@@ -1,0 +1,228 @@
+//! Gradient support for 2D graphics operations.
+//!
+//! This module provides gradient functionality including linear, radial, and conic gradients
+//! that can be used as fill and stroke styles in canvas operations.
+
+use skia_safe::{Shader, Color, Point, TileMode, Matrix};
+use skia_safe::{gradient_shader, gradient_shader::GradientShaderColors::Colors};
+
+use crate::utils::*;
+use crate::error::Result;
+
+/// Internal gradient representation supporting different gradient types
+#[derive(Debug, Clone)]
+enum Gradient {
+    /// Linear gradient between two points
+    Linear {
+        start: Point,
+        end: Point,
+        stops: Vec<f32>,
+        colors: Vec<Color>,
+    },
+    /// Radial gradient between two circles
+    Radial {
+        start_point: Point,
+        start_radius: f32,
+        end_point: Point,
+        end_radius: f32,
+        stops: Vec<f32>,
+        colors: Vec<Color>,
+    },
+    /// Conic (angular) gradient around a center point
+    Conic {
+        center: Point,
+        angle: f32,
+        stops: Vec<f32>,
+        colors: Vec<Color>,
+    }
+}
+
+impl Gradient {
+    /// Get reference to the color stops
+    fn get_stops(&self) -> &Vec<f32> {
+        match self {
+            Gradient::Linear { stops, .. } => stops,
+            Gradient::Radial { stops, .. } => stops,
+            Gradient::Conic { stops, .. } => stops,
+        }
+    }
+
+    /// Get reference to the colors
+    fn get_colors(&self) -> &Vec<Color> {
+        match self {
+            Gradient::Linear { colors, .. } => colors,
+            Gradient::Radial { colors, .. } => colors,
+            Gradient::Conic { colors, .. } => colors,
+        }
+    }
+
+    /// Add a color stop at the specified offset
+    /// 
+    /// Maintains sorted order of color stops by offset value.
+    fn add_stop(&mut self, offset: f32, color: Color) {
+        let stops = self.get_stops();
+
+        // Find insertion point to keep stops sorted
+        let idx = stops
+            .binary_search_by(|n| {
+                let val = n - f32::EPSILON;
+                val.partial_cmp(&offset).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .unwrap_or_else(|x| x);
+            
+        match self {
+            Gradient::Linear { colors, stops, .. } => {
+                colors.insert(idx, color);
+                stops.insert(idx, offset);
+            },
+            Gradient::Radial { colors, stops, .. } => {
+                colors.insert(idx, color);
+                stops.insert(idx, offset);
+            },
+            Gradient::Conic { colors, stops, .. } => {
+                colors.insert(idx, color);
+                stops.insert(idx, offset);
+            },
+        };
+    }
+}
+
+/// A canvas gradient that can be used as a fill or stroke style
+/// 
+/// CanvasGradient represents a gradient pattern that can be applied to drawing operations.
+/// It supports linear, radial, and conic gradients with customizable color stops.
+#[derive(Debug, Clone)]
+pub struct CanvasGradient {
+    gradient: Gradient,
+}
+
+impl CanvasGradient {
+    /// Create a linear gradient between two points
+    pub fn linear(x1: f32, y1: f32, x2: f32, y2: f32) -> Self {
+        let start = Point::new(x1, y1);
+        let end = Point::new(x2, y2);
+        let gradient = Gradient::Linear { 
+            start, 
+            end, 
+            stops: vec![], 
+            colors: vec![] 
+        };
+        Self { gradient }
+    }
+
+    /// Create a radial gradient between two circles
+    pub fn radial(x1: f32, y1: f32, r1: f32, x2: f32, y2: f32, r2: f32) -> Self {
+        let start_point = Point::new(x1, y1);
+        let end_point = Point::new(x2, y2);
+        let gradient = Gradient::Radial { 
+            start_point, 
+            start_radius: r1, 
+            end_point, 
+            end_radius: r2, 
+            stops: vec![], 
+            colors: vec![] 
+        };
+        Self { gradient }
+    }
+
+    /// Create a conic (angular) gradient around a center point
+    /// Parameters match Canvas API: (x, y, startAngle)
+    pub fn conic(x: f32, y: f32, start_angle: f32) -> Self {
+        let center = Point::new(x, y);
+        let angle_degrees = to_degrees(start_angle);
+        let gradient = Gradient::Conic { 
+            center, 
+            angle: angle_degrees, 
+            stops: vec![], 
+            colors: vec![] 
+        };
+        Self { gradient }
+    }
+
+    /// Get the Skia shader for this gradient
+    pub fn shader(&self) -> Option<Shader> {
+        match &self.gradient {
+            Gradient::Linear { start, end, stops, colors } => {
+                gradient_shader::linear(
+                    (*start, *end), 
+                    Colors(colors), 
+                    Some(stops.as_slice()), 
+                    TileMode::Clamp, 
+                    None, 
+                    None
+                )
+            },
+            Gradient::Radial { start_point, start_radius, end_point, end_radius, stops, colors } => {
+                gradient_shader::two_point_conical(
+                    *start_point, *start_radius,
+                    *end_point, *end_radius,
+                    Colors(colors), 
+                    Some(stops.as_slice()),
+                    TileMode::Clamp, 
+                    None, 
+                    None
+                )
+            },
+            Gradient::Conic { center, angle, stops, colors } => {
+                let Point { x, y } = *center;
+                let mut rotated = Matrix::new_identity();
+                rotated
+                    .pre_translate((x, y))
+                    .pre_rotate(*angle, None)
+                    .pre_translate((-x, -y));
+
+                gradient_shader::sweep(
+                    *center,
+                    Colors(colors),
+                    Some(stops.as_slice()),
+                    TileMode::Clamp,
+                    None, // angles
+                    None, // flags
+                    Some(&rotated), // local_matrix
+                )
+            }
+        }
+    }
+
+    /// Add a color stop to the gradient
+    /// 
+    /// The offset should be between 0.0 and 1.0, where 0.0 is the start of the gradient
+    /// and 1.0 is the end.
+    pub fn add_color_stop(&mut self, offset: f32, color: Color) -> Result<()> {
+        if !(0.0..=1.0).contains(&offset) {
+            return Err("Color stop offsets must be between 0.0 and 1.0".into());
+        }
+        self.gradient.add_stop(offset, color);
+        Ok(())
+    }
+    
+    /// Add a color stop to the gradient using a string color
+    /// 
+    /// The offset should be between 0.0 and 1.0. The color can be any CSS color string.
+    pub fn add_color_stop_str(&mut self, offset: f32, color: &str) -> Result<()> {
+        if !(0.0..=1.0).contains(&offset) {
+            return Err("Color stop offsets must be between 0.0 and 1.0".into());
+        }
+        let color = crate::utils::css_to_color(color)
+            .ok_or_else(|| crate::error::SkiaGraphicsError::color_error(format!("Invalid color: {}", color)))?;
+        self.gradient.add_stop(offset, color);
+        Ok(())
+    }
+
+    /// Check if the gradient is fully opaque
+    /// 
+    /// Returns true if all colors in the gradient have 100% alpha.
+    pub fn is_opaque(&self) -> bool {
+        !self.gradient.get_colors().iter().any(|c| c.a() < 255)
+    }
+
+    /// Get the gradient type as a string
+    pub fn gradient_type(&self) -> &'static str {
+        match &self.gradient {
+            Gradient::Linear { .. } => "Linear",
+            Gradient::Radial { .. } => "Radial",
+            Gradient::Conic { .. } => "Conic",
+        }
+    }
+}
+

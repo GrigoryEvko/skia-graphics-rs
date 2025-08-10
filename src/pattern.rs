@@ -1,0 +1,139 @@
+//! Pattern support for 2D graphics operations.
+//!
+//! This module provides pattern functionality that allows images, image data, and canvas
+//! content to be used as repeating fill and stroke styles in drawing operations.
+
+use skia_safe::{Shader, TileMode, Size, Matrix, FilterMode};
+
+use crate::image::{Content, Image, ImageData};
+use crate::context::Context2D;
+use crate::filter::ImageFilter;
+
+/// Internal representation of a pattern stamp
+#[derive(Debug, Clone)]
+struct Stamp {
+    content: Content,
+    dims: Size,
+    repeat: (TileMode, TileMode),
+    matrix: Matrix,
+}
+
+/// A canvas pattern that can be used as a fill or stroke style
+/// 
+/// CanvasPattern represents a repeating pattern based on image content that can be
+/// applied to drawing operations. It supports different repetition modes and transformations.
+#[derive(Debug, Clone)]
+pub struct CanvasPattern {
+    stamp: Stamp,
+}
+
+impl CanvasPattern {
+    /// Create a pattern from an image
+    pub fn from_image(image: &Image, canvas_width: f32, canvas_height: f32, repeat: (TileMode, TileMode)) -> Self {
+        let content = image.content.clone();
+        let dims = image.content.size();
+        let mut matrix = Matrix::new_identity();
+
+        if image.autosized && !dims.is_empty() {
+            // For SVG images with no intrinsic size, scale to canvas' smallest dimension
+            // This preserves compatibility with Chromium browsers behavior
+            let min_size = f32::min(canvas_width, canvas_height);
+            let factor = (min_size / dims.width, min_size / dims.height);
+            matrix.set_scale(factor, None);
+        }
+
+        let stamp = Stamp { content, dims, repeat, matrix };
+        Self { stamp }
+    }
+
+    /// Create a pattern from image data
+    pub fn from_image_data(image_data: &ImageData, repeat: (TileMode, TileMode)) -> Self {
+        let content = Content::from_image_data(image_data);
+        let dims = content.size();
+        let matrix = Matrix::new_identity();
+
+        let stamp = Stamp { content, dims, repeat, matrix };
+        Self { stamp }
+    }
+
+    /// Create a pattern from a canvas context
+    pub fn from_canvas(context: &mut Context2D, repeat: (TileMode, TileMode)) -> Self {
+        let content = context.get_picture()
+            .map(|picture| Content::Vector(picture))
+            .unwrap_or_default();
+        let dims = context.bounds.size();
+        let matrix = Matrix::new_identity();
+
+        let stamp = Stamp { content, dims, repeat, matrix };
+        Self { stamp }
+    }
+
+    /// Get the Skia shader for this pattern
+    pub fn shader(&self, image_filter: ImageFilter) -> Option<Shader> {
+        match &self.stamp.content {
+            Content::Bitmap(image) => {
+                image.to_shader(self.stamp.repeat, image_filter.sampling(), None).map(|shader|
+                    shader.with_local_matrix(&self.stamp.matrix)
+                )
+            },
+            Content::Vector(pict) => {
+                let shader = pict.to_shader(self.stamp.repeat, FilterMode::Linear, None, None);
+                Some(shader.with_local_matrix(&self.stamp.matrix))
+            },
+            _ => None
+        }
+    }
+
+    /// Check if the pattern is fully opaque
+    /// 
+    /// Returns true if the pattern content has no transparency.
+    pub fn is_opaque(&self) -> bool {
+        match &self.stamp.content {
+            Content::Bitmap(image) => image.is_opaque(),
+            _ => false
+        }
+    }
+
+    /// Set the transformation matrix for the pattern
+    pub fn set_transform(&mut self, matrix: Matrix) {
+        self.stamp.matrix = matrix;
+    }
+    
+    /// Set the transformation matrix for the pattern from a DOMMatrix
+    pub fn set_transform_from_dom_matrix(&mut self, dom_matrix: &crate::dom_matrix::DOMMatrix) {
+        self.stamp.matrix = dom_matrix.to_skia_matrix();
+    }
+
+    /// Set the transformation matrix for the pattern using affine transformation parameters
+    /// 
+    /// Parameters follow the Canvas API convention:
+    /// - a: horizontal scaling
+    /// - b: horizontal skewing  
+    /// - c: vertical skewing
+    /// - d: vertical scaling
+    /// - e: horizontal translation
+    /// - f: vertical translation
+    pub fn set_transform_affine(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) {
+        self.stamp.matrix = Matrix::from_affine(&[a, b, c, d, e, f]);
+    }
+
+    /// Get the pattern type and dimensions as a string
+    pub fn description(&self) -> String {
+        let style = match &self.stamp.content {
+            Content::Bitmap(..) => "Bitmap",
+            _ => "Canvas"
+        };
+        format!("{} {}×{}", style, self.stamp.dims.width, self.stamp.dims.height)
+    }
+
+    /// Get the pattern dimensions
+    pub fn dimensions(&self) -> Size {
+        self.stamp.dims
+    }
+
+    /// Get the repeat mode
+    pub fn repeat_mode(&self) -> (TileMode, TileMode) {
+        self.stamp.repeat
+    }
+}
+

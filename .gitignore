@@ -1,0 +1,68 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is usually excluded for libraries
+Cargo.lock
+
+# Temporary test files
+test_antialiasing.rs
+
+# IDE directories
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS specific files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Debug and profiling
+*.prof
+*.gcda
+*.gcno
+*.gcov
+perf.data
+perf.data.old
+flamegraph.svg
+
+# Documentation build
+/target/doc/
+
+# Backup files
+*.backup
+*.bak
+*.tmp
+*.temp
+
+# Log files
+*.log
+
+# Environment files
+.env
+.env.local
+
+# Build directories (in case of multiple builds)
+/debug/
+/release/
+/build/
+/dist/
+
+# Coverage reports
+/coverage/
+*.lcov
+/tarpaulin-report.html
+
+# Benchmark results
+/benches/target/
+
+# Rustfmt backup files
+**/*.rs.fmt

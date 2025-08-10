@@ -1,0 +1,529 @@
+//! Font library management for the graphics system.
+//!
+//! This module provides the FontLibrary struct which manages system fonts,
+//! dynamically loaded fonts, and font collections. It supports loading fonts
+//! from files, querying available families, and managing variable fonts.
+
+use std::sync::OnceLock;
+use std::cell::RefCell;
+use std::fs;
+use std::path::Path;
+use std::collections::HashMap;
+
+use skia_safe::{FontMgr, FontArguments, Typeface};
+use skia_safe::font_style::{FontStyle, Slant};
+use skia_safe::font_arguments::{VariationPosition, variation_position::Coordinate};
+use skia_safe::textlayout::{FontCollection, TypefaceFontProvider, TextStyle};
+use skia_safe::utils::OrderedFontMgr;
+
+use crate::typography::{FontSpec, from_width, from_slant, typeface_wght_range};
+use crate::error::{Result, SkiaGraphicsError};
+
+#[cfg(target_os = "windows")]
+use allsorts::{
+  binary::read::ReadScope,
+  subset::whole_font,
+  tables::FontTableProvider,
+  woff::WoffFont,
+  woff2::Woff2Font,
+};
+
+thread_local!(static LIBRARY: OnceLock<RefCell<FontLibrary>> = const { OnceLock::new() };);
+
+#[derive(PartialEq, Eq, Hash)]
+/// Cache key for font collections based on font properties
+/// 
+/// Used to efficiently cache FontCollection instances by family names, weight, and slant
+pub struct CollectionKey {
+    families: String,
+    weight: i32,
+    slant: Slant,
+}
+
+impl CollectionKey {
+  /// Create a new CollectionKey from a TextStyle
+  pub fn new(style: &TextStyle) -> Self {
+    let families = style.font_families();
+    let families = families.iter().collect::<Vec<&str>>().join(", ");
+    let weight = *style.font_style().weight();
+    let slant = style.font_style().slant();
+    CollectionKey{ families, weight, slant }
+  }
+}
+
+/// Central font management system
+///
+/// FontLibrary manages all available fonts including system fonts and dynamically
+/// loaded fonts. It provides font collections for text layout and supports
+/// variable fonts with weight axis interpolation.
+pub struct FontLibrary {
+    /// System font manager for accessing platform fonts
+    pub mgr: FontMgr,
+    /// Dynamically loaded fonts with optional aliases
+    pub fonts: Vec<(Typeface, Option<String>)>,
+    /// Generic font family mappings (serif, sans-serif, monospace, etc.)
+    pub generics: Vec<(Typeface, Option<String>)>,
+    /// Current font collection containing all available fonts
+    pub collection: Option<FontCollection>,
+    collection_cache: HashMap<CollectionKey, FontCollection>,
+    collection_hinted: bool,
+  }
+
+impl FontLibrary {
+    /// Execute a function with access to the shared FontLibrary instance
+    /// 
+    /// This provides thread-local access to the global font library singleton.
+    pub fn with_shared<T, F>(f:F) -> T
+      where F:FnOnce(&mut FontLibrary) -> T
+    {
+      LIBRARY.with(|lib_lock|{
+        let shared_lib = lib_lock.get_or_init(||{
+          RefCell::new(FontLibrary{
+            mgr:FontMgr::default(), collection:None, collection_cache:HashMap::new(), collection_hinted:false, fonts:vec![], generics:vec![]
+          })
+        });
+
+        f(&mut shared_lib.borrow_mut())
+      })
+    }
+    
+    /// Execute a function with exclusive access to the FontLibrary instance
+    /// 
+    /// This is an alias for with_shared, provided for compatibility.
+    pub fn with_exclusive<T, F>(f:F) -> T
+      where F:FnOnce(&mut FontLibrary) -> T
+    {
+      Self::with_shared(f)
+    }
+
+    fn font_collection(&mut self) -> FontCollection{
+      // lazily initialize font collection on first actual use
+      if self.collection.is_none(){
+        // set up generic font family mappings
+        if self.generics.is_empty(){
+          let mut generics = vec![];
+          let mut font_stacks = HashMap::new();
+          font_stacks.insert("serif", vec!["Times", "Nimbus Roman", "Times New Roman", "Tinos", "Noto Serif", "Liberation Serif", "DejaVu Serif", "Source Serif Pro"]);
+          font_stacks.insert("sans-serif", vec!["Avenir Next", "Avenir", "Helvetica Neue", "Helvetica", "Arial Nova", "Arial", "Inter", "Arimo", "Roboto", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Nimbus Sans", "Clear Sans", "Lato", "Cantarell", "Arimo", "Ubuntu"]);
+          font_stacks.insert("monospace", vec!["Cascadia Code", "Source Code Pro", "Menlo", "Consolas", "Monaco", "Liberation Mono", "Ubuntu Mono", "Roboto Mono", "Lucida Console", "Monaco", "Courier New", "Courier"]);
+          font_stacks.insert("system-ui", vec!["Helvetica Neue", "Ubuntu", "Segoe UI", "Fira Sans", "Roboto", "DroidSans", "Tahoma"]);
+          // see also: https://modernfontstacks.com | https://systemfontstack.com | https://www.ctrl.blog/entry/font-stack-text.html
+
+          // Set up mappings for generic font names based on the first match found on the system
+          for (generic_name, families) in font_stacks.into_iter() {
+            let best_match = families.iter().find_map(|fam| {
+              let mut style_set = self.mgr.match_family(fam);
+              match style_set.count() > 0{
+                true => Some(style_set),
+                false => None
+              }
+            });
+
+            let alias = Some(generic_name.to_string());
+            if let Some(mut style_set) = best_match{
+              for style_index in 0..style_set.count() {
+                if let Some(font) = style_set.new_typeface(style_index){
+                  generics.push((font, alias.clone()));
+                }
+              }
+            }
+          }
+          self.generics = generics;
+        }
+
+        self.rebuild_collection(); // assigns to self.collection
+      };
+
+      self.collection.as_ref()
+        .cloned()
+        .unwrap_or_else(|| {
+          // Fallback: create a new collection if somehow none exists
+          let mut collection = FontCollection::new();
+          collection.set_default_font_manager(Some(self.mgr.clone()), None);
+          collection
+        })
+    }
+
+    /// Get a font manager that includes both system and dynamically loaded fonts
+    /// 
+    /// Returns a merged FontMgr containing system fonts, generic family mappings,
+    /// and any fonts that have been dynamically loaded.
+    pub fn font_mgr(&mut self) -> FontMgr {
+      // collect non-system fonts in a provider
+      let mut dyn_mgr = TypefaceFontProvider::new();
+
+      // add a sensible fallback as the first font so the default isn't just whatever is alphabetically first
+      if let Some(fallback) = self.font_collection()
+        .find_typefaces(&["system-ui", "sans-serif", "serif"], FontStyle::normal())
+        .into_iter().nth(0){ dyn_mgr.register_typeface(fallback, None); }
+
+      // add generic mappings & user-loaded fonts
+      for (font, alias) in &self.generics{
+        dyn_mgr.register_typeface(font.clone(), alias.as_deref());
+      }
+      for (font, alias) in &self.fonts{
+        dyn_mgr.register_typeface(font.clone(), alias.as_deref());
+      }
+
+      // merge system & non-system fonts into single FontMgr
+      let mut union_mgr = OrderedFontMgr::new();
+      union_mgr.append(dyn_mgr); // generics & user-loaded fonts
+      union_mgr.append(self.mgr.clone()); // system fonts
+      union_mgr.into()
+    }
+
+    /// Get all available font family names
+    pub fn families(&self) -> Vec<String>{
+      let mut names:Vec<String> = self.mgr.family_names().collect();
+      for (font, alias) in &self.fonts {
+        names.push(match alias{
+          Some(name) => name.clone(),
+          None => font.family_name()
+        })
+      }
+      names.sort();
+      names.dedup();
+      names
+    }
+
+    fn family_details(&self, family:&str) -> (Vec<f32>, Vec<String>, Vec<String>){
+      // merge the system fonts and our dynamically added fonts into one list of FontStyles
+      let mut dynamic = TypefaceFontProvider::new();
+      for (font, alias) in &self.fonts{
+        dynamic.register_typeface(font.clone(), alias.as_deref());
+      }
+      let std_mgr = self.mgr.clone();
+      let dyn_mgr:FontMgr = dynamic.into();
+      let mut std_set = std_mgr.match_family(family);
+      let mut dyn_set = dyn_mgr.match_family(family);
+      let std_styles = (0..std_set.count()).map(|i| std_set.style(i));
+      let dyn_styles = (0..dyn_set.count()).map(|i| dyn_set.style(i));
+      let all_styles = std_styles.chain(dyn_styles);
+
+      // set up a collection to query for variable fonts who specify their weights
+      // via the 'wght' axis rather than through distinct files with different FontStyles
+      let mut var_fc = FontCollection::new();
+      var_fc.set_default_font_manager(self.mgr.clone(), None);
+      var_fc.set_asset_font_manager(Some(dyn_mgr));
+
+      // pull style values out of each matching font
+      let mut weights:Vec<i32> = vec![];
+      let mut widths:Vec<String> = vec![];
+      let mut styles:Vec<String> = vec![];
+      all_styles.for_each(|(style, _name)| {
+        widths.push(from_width(style.width()));
+        styles.push(from_slant(style.slant()));
+        weights.push(*style.weight());
+        if let Some(font) = var_fc.find_typefaces(&[&family], style).first(){
+          // for variable fonts, report all the 100× sizes they support within their wght range
+          weights.append(&mut typeface_wght_range(font));
+        }
+      });
+
+      // repackage collected values
+      widths.sort_by(|a, b| a.replace("normal", "_").cmp(&b.replace("normal", "_")));
+      widths.dedup();
+      styles.sort_by(|a, b| a.replace("normal", "_").cmp(&b.replace("normal", "_")));
+      styles.dedup();
+      weights.sort_unstable();
+      weights.dedup();
+      let weights = weights.iter().map(|w| *w as f32 ).collect();
+      (weights, widths, styles)
+    }
+
+    fn add_typeface(&mut self, font:Typeface, alias:Option<String>){
+      // make sure the collection & generics have been initialized before starting
+      self.font_collection();
+
+      // replace any previously added font with the same metadata/alias
+      if let Some(idx) = self.fonts.iter().position(|(old_font, old_alias)|
+        match alias.is_some(){
+          true => old_alias == &alias,
+          false => old_font.family_name() == font.family_name()
+        } && old_font.font_style() == font.font_style()
+      ){
+        self.fonts.remove(idx);
+      }
+
+      // add the new typeface/alias and recreate the FontCollection to include it
+      self.fonts.push((font, alias));
+      self.rebuild_collection();
+    }
+
+    fn rebuild_collection(&mut self){
+      let mut assets = TypefaceFontProvider::new();
+      for (font, alias) in &self.generics {
+        assets.register_typeface(font.clone(), alias.as_deref());
+      }
+      for (font, alias) in &self.fonts {
+        assets.register_typeface(font.clone(), alias.as_deref());
+      }
+
+      let mut style_set = assets.match_family("system-ui");
+      let default_fam = match style_set.count() > 1{
+        true => style_set.match_style(FontStyle::default()),
+        false => self.mgr.legacy_make_typeface(None, FontStyle::default())
+      }.map(|f| f.family_name());
+
+      let mut collection = FontCollection::new();
+      collection.set_default_font_manager(self.mgr.clone(), default_fam.as_deref());
+      collection.set_asset_font_manager(Some(assets.into()));
+      self.collection = Some(collection);
+      self.collection_cache.drain();
+    }
+
+    /// Update a TextStyle with a new font specification
+    /// 
+    /// Returns a new TextStyle with the specified font family, size, weight, and features,
+    /// or None if the requested font family is not available.
+    pub fn update_style(&mut self, orig_style:&TextStyle, spec: &FontSpec) -> Option<TextStyle>{
+      let mut style = orig_style.clone();
+
+      // only update the style if a usable family name was specified
+      self.font_collection()
+        .find_typefaces(&spec.families, spec.style())
+        .into_iter().nth(0)
+        .map(|typeface| {
+          style.set_typeface(typeface);
+          style.set_font_families(&spec.families);
+          style.set_font_style(spec.style());
+          style.set_font_size(spec.size);
+          style.reset_font_features();
+          for (feat, val) in &spec.features{
+            style.add_font_feature(feat, *val);
+          }
+          style
+        })
+    }
+
+    /// Enable or disable font hinting and clear caches if changed
+    /// 
+    /// Font hinting improves text clarity at small sizes but may affect rendering performance.
+    pub fn set_hinting(&mut self, hinting:bool) -> &mut Self{
+      // skia's rasterizer cache doesn't take hinting into account, so manually invalidate if changed
+      if hinting != self.collection_hinted{
+        self.collection_hinted = hinting;
+        self.collection_cache.iter_mut().for_each(|(_, fc)| fc.clear_caches());
+        self.font_collection().clear_caches();
+      }
+      self
+    }
+
+    /// Get a font collection optimized for the given text style
+    /// 
+    /// For variable fonts, this creates a specialized FontCollection with the exact
+    /// weight instance. For regular fonts, returns the standard collection.
+    pub fn collect_fonts(&mut self, style: &TextStyle) -> FontCollection {
+      let families = style.font_families();
+      let families:Vec<&str> = families.iter().collect();
+      let matches = self.font_collection().find_typefaces(&families, style.font_style());
+
+      // if the matched typeface is a variable font, create an instance that matches
+      // the current weight settings and return early with a new FontCollection that
+      // contains just that single font instance
+      if let Some(font) = matches.first() {
+        if let Some(params) = font.variation_design_parameters(){
+
+          // memoize the generation of single-weight FontCollections for variable fonts
+          let key = CollectionKey::new(style);
+          if let Some(collection) = self.collection_cache.get(&key){
+            return collection.clone()
+          }
+
+          // reconnect to the user-specified family name (if provided)
+          let alias = self.fonts.iter().find_map(|(face, alias)|
+            if Typeface::equal(font, face){ alias.clone() }else{ None }
+          );
+
+          for param in params {
+            let chars = vec![param.tag.a(), param.tag.b(), param.tag.c(), param.tag.d()];
+            let tag = String::from_utf8(chars).unwrap_or_default();
+            if tag == "wght"{
+              // NB: currently setting the value to *one less* than what was requested
+              //     to work around weird Skia behavior that returns something nonlinearly
+              //     weighted in many cases (but not for ±1 of that value). This makes it so
+              //     that n × 100 values will render correctly (and the bug will manifest at
+              //     n × 100 + 1 instead)
+              let weight = *style.font_style().weight() - 1;
+              let value = (weight as f32).max(param.min).min(param.max);
+              let coords = [ Coordinate { axis: param.tag, value } ];
+              let v_pos = VariationPosition { coordinates: &coords };
+              let args = FontArguments::new().set_variation_design_position(v_pos);
+              let face = match font.clone_with_arguments(&args) {
+                Some(face) => face,
+                None => {
+                  // If cloning with arguments fails, fall back to original font
+                  font.clone()
+                }
+              };
+
+              let mut dynamic = TypefaceFontProvider::new();
+              dynamic.register_typeface(face, alias.as_deref());
+
+              let mut collection = FontCollection::new();
+              collection.set_default_font_manager(self.mgr.clone(), None);
+              collection.set_asset_font_manager(Some(dynamic.into()));
+              self.collection_cache.insert(key, collection.clone());
+              return collection
+            }
+          }
+        }
+      }
+
+      // if the matched font wasn't variable, then just return the standard collection
+      self.font_collection()
+    }
+
+    /// Add a font from a file path
+    /// 
+    /// Loads a font file and registers it with the library. Returns information
+    /// about the loaded font including family name, weight, width, and style.
+    pub fn add_font_file(&mut self, path: &Path, alias: Option<String>) -> Result<FontInfo> {
+        let bytes = fs::read(path)
+            .map_err(|e| SkiaGraphicsError::font_error(format!("{}: \"{}\"", e, path.display())))?;
+
+        #[cfg(target_os = "windows")]
+        let bytes = {
+            fn decode_woff(bytes: &Vec<u8>) -> Option<Vec<u8>> {
+                let woff = ReadScope::new(&bytes).read::<WoffFont>().ok()?;
+                let tags = woff.table_tags()?;
+                whole_font(&woff, &tags).ok()
+            }
+
+            fn decode_woff2(bytes: &Vec<u8>) -> Option<Vec<u8>> {
+                let woff2 = ReadScope::new(&bytes).read::<Woff2Font>().ok()?;
+                let tables = woff2.table_provider(0).ok()?;
+                let tags = tables.table_tags()?;
+                whole_font(&tables, &tags).ok()
+            }
+
+            match path.to_string_lossy().to_ascii_lowercase() {
+                name if name.ends_with(".woff") => decode_woff(&bytes),
+                name if name.ends_with(".woff2") => decode_woff2(&bytes),
+                _ => None
+            }
+        }.unwrap_or(bytes);
+
+        let typeface = self.mgr.new_from_data(&bytes, None)
+            .ok_or_else(|| SkiaGraphicsError::font_error(format!("Could not decode font data in {}", path.display())))?;
+
+        let info = FontInfo::from_typeface(&typeface, path.to_string_lossy().to_string(), alias.clone());
+        self.add_typeface(typeface, alias);
+        Ok(info)
+    }
+
+    /// Check if a font family is available
+    pub fn has_family(&self, family: &str) -> bool {
+        self.families().contains(&family.to_string())
+    }
+
+    /// Get details about a font family
+    /// 
+    /// Returns weights, widths, and styles available for the family,
+    /// or None if the family is not found.
+    pub fn get_family_details(&self, family: &str) -> Option<FamilyDetails> {
+        let (weights, widths, styles) = self.family_details(family);
+        if weights.is_empty() {
+            None
+        } else {
+            Some(FamilyDetails {
+                family: family.to_string(),
+                weights,
+                widths,
+                styles,
+            })
+        }
+    }
+
+
+    /// Clear all dynamically loaded fonts
+    pub fn reset(&mut self) {
+        self.fonts.clear();
+        self.collection = None;
+        self.collection_cache.drain();
+    }
+    
+    // Additional methods for compatibility with original API
+    
+    /// Get details about a font family (compatibility method)
+    pub fn describe_family(&self, family: &str) -> Option<FamilyDetails> {
+        let (weights, widths, styles) = self.family_details(family);
+        if weights.is_empty() {
+            None
+        } else {
+            Some(FamilyDetails {
+                family: family.to_string(),
+                weights,
+                widths,
+                styles,
+            })
+        }
+    }
+    
+    /// Load a font from file data
+    pub fn use_font(&mut self, data: &[u8]) -> Result<FontInfo> {
+        let typeface = self.mgr.new_from_data(data, None)
+            .ok_or_else(|| SkiaGraphicsError::font_error("Could not decode font data".to_string()))?;
+        
+        let info = FontInfo::from_typeface(&typeface, String::new(), None);
+        self.add_typeface(typeface, None);
+        Ok(info)
+    }
+    
+    /// Load a font from file data with an alias
+    pub fn use_font_as(&mut self, alias: &str, data: &[u8]) -> Result<FontInfo> {
+        let typeface = self.mgr.new_from_data(data, None)
+            .ok_or_else(|| SkiaGraphicsError::font_error("Could not decode font data".to_string()))?;
+        
+        let mut info = FontInfo::from_typeface(&typeface, String::new(), Some(alias.to_string()));
+        info.family = alias.to_string(); // Use alias as the family name for compatibility
+        self.add_typeface(typeface, Some(alias.to_string()));
+        Ok(info)
+    }
+}
+
+/// Information about a loaded font
+#[derive(Debug, Clone)]
+pub struct FontInfo {
+    /// Font family name
+    pub family: String,
+    /// Font weight (100-900)
+    pub weight: i32,
+    /// Font width name
+    pub width: String,
+    /// Font style (normal, italic, oblique)
+    pub style: String,
+    /// File path
+    pub file: String,
+    /// Optional alias
+    pub alias: Option<String>,
+}
+
+impl FontInfo {
+    fn from_typeface(typeface: &Typeface, file: String, alias: Option<String>) -> Self {
+        let family = typeface.family_name();
+        let style = typeface.font_style();
+        
+        FontInfo {
+            family,
+            weight: *style.weight(),
+            width: from_width(style.width()),
+            style: from_slant(style.slant()),
+            file,
+            alias,
+        }
+    }
+}
+
+/// Details about a font family
+#[derive(Debug, Clone)]
+pub struct FamilyDetails {
+    /// Family name
+    pub family: String,
+    /// Available weights
+    pub weights: Vec<f32>,
+    /// Available widths
+    pub widths: Vec<String>,
+    /// Available styles
+    pub styles: Vec<String>,
+}
