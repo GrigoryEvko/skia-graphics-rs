@@ -147,8 +147,8 @@ let simplified = path.simplify(FillType::Winding);
 let transformed = path.transform(&matrix);
 let offset = path.offset(dx, dy);
 
-// Interpolation
-let interpolated = path1.interpolate(&path2, 0.5);
+// Interpolation (returns Result - paths must have matching structure)
+let interpolated = path1.interpolate(&path2, 0.5)?;
 ```
 
 ### Text Rendering

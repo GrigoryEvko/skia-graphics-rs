@@ -8,7 +8,7 @@ mod test_utils;
 use test_utils::*;
 use skia_graphics_rs::BlendMode;
 use skia_graphics_rs::context::Dye;
-use skia_safe::path::FillType;
+use skia_safe::PathFillType;
 
 #[test]
 fn test_context2d_get_set_current_transform() {
@@ -254,7 +254,7 @@ fn test_context2d_clip_evenodd() {
     // -----
     // w | b
     test_canvas.ctx().save();
-    test_canvas.ctx().clip_with_rule(FillType::EvenOdd);
+    test_canvas.ctx().clip_with_rule(PathFillType::EvenOdd);
     test_canvas.ctx().set_fill_style(Dye::Color(skia_graphics_rs::utils::css_to_color("black").unwrap()));
     test_canvas.ctx().fill_rect(0.0, 0.0, 2.0, 2.0);
     test_canvas.ctx().restore();
@@ -301,7 +301,7 @@ fn test_context2d_fill_evenodd() {
     // b | w  
     // -----
     // w | b
-    test_canvas.ctx().fill_with_rule(FillType::EvenOdd);
+    test_canvas.ctx().fill_with_rule(PathFillType::EvenOdd);
     
     // Check pixel pattern (if rendering is available)  
     assert_eq!(test_canvas.pixel(0, 0), BLACK);

@@ -3,24 +3,33 @@ use skia_safe::{gpu::DirectContext, ImageInfo, Image, Rect, Matrix, Color, Surfa
 use serde_json::{json, Value};
 use crate::context::page::{Page, ExportOptions};
 
-#[cfg(feature = "metal")]
+// Metal backend - only on Apple platforms
+#[cfg(all(feature = "metal", any(target_os = "macos", target_os = "ios")))]
 mod metal;
-#[cfg(feature = "metal")]
+#[cfg(all(feature = "metal", any(target_os = "macos", target_os = "ios")))]
 use crate::gpu::metal::MetalEngine as Engine;
-#[cfg(all(feature = "metal", feature = "window"))]
+#[cfg(all(feature = "metal", feature = "window", any(target_os = "macos", target_os = "ios")))]
 pub use crate::gpu::metal::MetalRenderer as Renderer;
 
-
-#[cfg(feature = "vulkan")]
+// Vulkan backend - on non-Apple platforms when Metal is not available
+#[cfg(all(feature = "vulkan", not(all(feature = "metal", any(target_os = "macos", target_os = "ios")))))]
 mod vulkan;
-#[cfg(feature = "vulkan")]
+#[cfg(all(feature = "vulkan", not(all(feature = "metal", any(target_os = "macos", target_os = "ios")))))]
 use crate::gpu::vulkan::engine::VulkanEngine as Engine;
-#[cfg(all(feature = "vulkan", feature = "window"))]
+#[cfg(all(feature = "vulkan", feature = "window", not(all(feature = "metal", any(target_os = "macos", target_os = "ios")))))]
 pub use crate::gpu::vulkan::renderer::VulkanRenderer as Renderer;
 
-#[cfg(not(any(feature = "vulkan", feature = "metal")))]
+// CPU-only fallback when no GPU backend is available
+#[cfg(not(any(
+    all(feature = "metal", any(target_os = "macos", target_os = "ios")),
+    all(feature = "vulkan", not(all(feature = "metal", any(target_os = "macos", target_os = "ios"))))
+)))]
 struct Engine { }
-#[cfg(not(any(feature = "vulkan", feature = "metal")))]
+#[cfg(not(any(
+    all(feature = "metal", any(target_os = "macos", target_os = "ios")),
+    all(feature = "vulkan", not(all(feature = "metal", any(target_os = "macos", target_os = "ios"))))
+)))]
+#[allow(dead_code)]
 impl Engine {
     pub fn supported() -> bool { false }
     pub fn status() -> Value { serde_json::json!({
@@ -29,6 +38,7 @@ impl Engine {
         "device": "CPU-based renderer (compiled without GPU support)",
         "error": Value::Null,
     })}
+    pub fn api() -> Option<String> { None }
     // placeholders that match the GPU signatures (for the type-checker) but will never be called
     // (see the RenderingEngine methods for their inline implementation when in CPU mode)
     pub fn make_surface(_info: &ImageInfo, _opts:&ExportOptions) -> Result<Surface, String>{ panic!() }
@@ -78,15 +88,20 @@ impl RenderingEngine{
     }
 
     /// Get detailed status information about this rendering engine
-    pub fn status(&self) -> serde_json::Value {
-        let mut status = Engine::status();
-        if let Self::CPU = self{
-            if Engine::supported(){
-                status["renderer"] = json!("CPU");
-                status["device"] = json!("CPU-based renderer (GPU manually disabled)")
-            }
+    ///
+    /// When `is_manually_disabled` is true, returns CPU status with GPU info (driver, threads)
+    /// to indicate that GPU was available but manually disabled by the user.
+    pub fn status(&self, is_manually_disabled: bool) -> serde_json::Value {
+        match is_manually_disabled {
+            true => json!({
+                "renderer": "CPU",
+                "api": Engine::api(),
+                "device": "CPU-based renderer (GPU manually disabled)",
+                "driver": "N/A",
+                "threads": rayon::current_num_threads()
+            }),
+            false => Engine::status(),
         }
-        status
     }
 
     /// Get a human-readable description of any GPU support issues

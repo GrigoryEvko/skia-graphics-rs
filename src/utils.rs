@@ -89,7 +89,8 @@ use skia_safe::{ColorType, ColorSpace};
 pub fn to_color_space(mode_name: &str) -> ColorSpace {
     match mode_name {
         // TODO: add display-p3 support
-        "srgb" | _ => ColorSpace::new_srgb()
+        "srgb" => ColorSpace::new_srgb(),
+        _ => ColorSpace::new_srgb()
     }
 }
 
@@ -123,7 +124,8 @@ pub fn to_color_type(type_name: &str) -> ColorType {
         "N32" => ColorType::N32,
         "RGB888x" | "rgb" => ColorType::RGB888x,
         "BGRA8888" | "bgra" => ColorType::BGRA8888,
-        "RGBA8888" | "rgba" | _ => ColorType::RGBA8888,
+        "RGBA8888" | "rgba" => ColorType::RGBA8888,
+        _ => ColorType::RGBA8888,
     }
 }
 
@@ -388,22 +390,22 @@ pub fn from_1d_style(mode:path_1d_path_effect::Style) -> String{
   }.to_string()
 }
 
-use skia_safe::path::FillType;
+use skia_safe::PathFillType;
 
-/// Convert a fill rule string to FillType
-pub fn to_fill_rule(rule: &str) -> Option<FillType> {
+/// Convert a fill rule string to PathFillType
+pub fn to_fill_rule(rule: &str) -> Option<PathFillType> {
     match rule {
-        "nonzero" => Some(FillType::Winding),
-        "evenodd" => Some(FillType::EvenOdd),
+        "nonzero" => Some(PathFillType::Winding),
+        "evenodd" => Some(PathFillType::EvenOdd),
         _ => None
     }
 }
 
 /// Get a fill rule from a string, with a default value
-pub fn fill_rule_or_default(rule: Option<&str>, default: &str) -> FillType {
+pub fn fill_rule_or_default(rule: Option<&str>, default: &str) -> PathFillType {
     rule.or(Some(default))
         .and_then(to_fill_rule)
-        .unwrap_or(FillType::Winding)
+        .unwrap_or(PathFillType::Winding)
 }
 
 use crate::gpu::RenderingEngine;

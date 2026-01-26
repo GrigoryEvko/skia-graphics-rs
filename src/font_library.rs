@@ -8,7 +8,9 @@ use std::sync::OnceLock;
 use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
+use std::num::NonZeroUsize;
 use std::collections::HashMap;
+use lru::LruCache;
 
 use skia_safe::{FontMgr, FontArguments, Typeface};
 use skia_safe::font_style::{FontStyle, Slant};
@@ -19,7 +21,6 @@ use skia_safe::utils::OrderedFontMgr;
 use crate::typography::{FontSpec, from_width, from_slant, typeface_wght_range};
 use crate::error::{Result, SkiaGraphicsError};
 
-#[cfg(target_os = "windows")]
 use allsorts::{
   binary::read::ReadScope,
   subset::whole_font,
@@ -51,6 +52,10 @@ impl CollectionKey {
   }
 }
 
+/// Maximum number of cached FontCollections for variable font instances.
+/// Prevents unbounded memory growth in long-running applications.
+const MAX_COLLECTION_CACHE_SIZE: usize = 100;
+
 /// Central font management system
 ///
 /// FontLibrary manages all available fonts including system fonts and dynamically
@@ -58,28 +63,49 @@ impl CollectionKey {
 /// variable fonts with weight axis interpolation.
 pub struct FontLibrary {
     /// System font manager for accessing platform fonts
-    pub mgr: FontMgr,
+    mgr: FontMgr,
     /// Dynamically loaded fonts with optional aliases
-    pub fonts: Vec<(Typeface, Option<String>)>,
+    fonts: Vec<(Typeface, Option<String>)>,
     /// Generic font family mappings (serif, sans-serif, monospace, etc.)
-    pub generics: Vec<(Typeface, Option<String>)>,
+    generics: Vec<(Typeface, Option<String>)>,
     /// Current font collection containing all available fonts
-    pub collection: Option<FontCollection>,
-    collection_cache: HashMap<CollectionKey, FontCollection>,
+    collection: Option<FontCollection>,
+    /// LRU cache for variable font collections with bounded size to prevent memory leaks
+    collection_cache: LruCache<CollectionKey, FontCollection>,
     collection_hinted: bool,
-  }
+}
 
 impl FontLibrary {
     /// Execute a function with access to the shared FontLibrary instance
-    /// 
+    ///
     /// This provides thread-local access to the global font library singleton.
+    /// On Linux, automatically detects systems without fontconfig and sets up
+    /// fallback to bundled fonts.
     pub fn with_shared<T, F>(f:F) -> T
       where F:FnOnce(&mut FontLibrary) -> T
     {
       LIBRARY.with(|lib_lock|{
         let shared_lib = lib_lock.get_or_init(||{
+          // Detect Linux systems without a working fontconfig setup and use the
+          // fallback config in `lib/fonts` instead. This is critical for minimal
+          // Linux environments like Docker containers, AWS Lambda, etc.
+          #[cfg(target_os = "linux")]
+          {
+            let has_config = fs::exists(Path::new("/etc/fonts/fonts.conf")).unwrap_or(false);
+            let has_override = std::env::var_os("FONTCONFIG_PATH").is_some()
+                            || std::env::var_os("FONTCONFIG_FILE").is_some();
+            if !(has_config || has_override) {
+              if let Some(mut fallback_config_path) = process_path::get_dylib_path() {
+                fallback_config_path.set_file_name("fonts");
+                std::env::set_var("FONTCONFIG_PATH", fallback_config_path);
+              }
+            }
+          }
+
           RefCell::new(FontLibrary{
-            mgr:FontMgr::default(), collection:None, collection_cache:HashMap::new(), collection_hinted:false, fonts:vec![], generics:vec![]
+            mgr:FontMgr::default(), collection:None,
+            collection_cache:LruCache::new(NonZeroUsize::new(MAX_COLLECTION_CACHE_SIZE).unwrap()),
+            collection_hinted:false, fonts:vec![], generics:vec![]
           })
         });
 
@@ -221,9 +247,9 @@ impl FontLibrary {
       });
 
       // repackage collected values
-      widths.sort_by(|a, b| a.replace("normal", "_").cmp(&b.replace("normal", "_")));
+      widths.sort_by_key(|a| a.replace("normal", "_"));
       widths.dedup();
-      styles.sort_by(|a, b| a.replace("normal", "_").cmp(&b.replace("normal", "_")));
+      styles.sort_by_key(|a| a.replace("normal", "_"));
       styles.dedup();
       weights.sort_unstable();
       weights.dedup();
@@ -269,7 +295,7 @@ impl FontLibrary {
       collection.set_default_font_manager(self.mgr.clone(), default_fam.as_deref());
       collection.set_asset_font_manager(Some(assets.into()));
       self.collection = Some(collection);
-      self.collection_cache.drain();
+      self.collection_cache.clear();
     }
 
     /// Update a TextStyle with a new font specification
@@ -310,35 +336,39 @@ impl FontLibrary {
     }
 
     /// Get a font collection optimized for the given text style
-    /// 
+    ///
     /// For variable fonts, this creates a specialized FontCollection with the exact
-    /// weight instance. For regular fonts, returns the standard collection.
+    /// weight instance for ALL matching variable fonts. For regular fonts, returns
+    /// the standard collection.
     pub fn collect_fonts(&mut self, style: &TextStyle) -> FontCollection {
       let families = style.font_families();
       let families:Vec<&str> = families.iter().collect();
       let matches = self.font_collection().find_typefaces(&families, style.font_style());
 
-      // if the matched typeface is a variable font, create an instance that matches
-      // the current weight settings and return early with a new FontCollection that
-      // contains just that single font instance
-      if let Some(font) = matches.first() {
-        if let Some(params) = font.variation_design_parameters(){
+      // if any of the matched typefaces is a variable font, create an instance that
+      // matches the current weight settings and add it to a dynamic font mgr
+      if matches.iter().any(|font| font.variation_design_parameters().is_some()) {
+        // memoize the generation of FontCollections for instanced variable fonts
+        let key = CollectionKey::new(style);
+        if let Some(collection) = self.collection_cache.get(&key) {
+          return collection.clone()
+        }
 
-          // memoize the generation of single-weight FontCollections for variable fonts
-          let key = CollectionKey::new(style);
-          if let Some(collection) = self.collection_cache.get(&key){
-            return collection.clone()
-          }
+        // collect any instantiated variable fonts in a TFP to be used as the 'dynamic'
+        // font mgr (which is searched before the 'asset' or the 'default' mgr)
+        let mut dynamic = TypefaceFontProvider::new();
 
-          // reconnect to the user-specified family name (if provided)
-          let alias = self.fonts.iter().find_map(|(face, alias)|
-            if Typeface::equal(font, face){ alias.clone() }else{ None }
-          );
+        for font in matches.iter() {
+          if let Some(params) = font.variation_design_parameters() {
+            // find the weight axis
+            let weight_param = params.into_iter().find(|param| {
+              let chars = vec![param.tag.a(), param.tag.b(), param.tag.c(), param.tag.d()];
+              let tag = String::from_utf8(chars).unwrap_or_default();
+              tag == "wght"
+            });
 
-          for param in params {
-            let chars = vec![param.tag.a(), param.tag.b(), param.tag.c(), param.tag.d()];
-            let tag = String::from_utf8(chars).unwrap_or_default();
-            if tag == "wght"{
+            if let Some(param) = weight_param {
+              // create an instance at the proper 'wght' for this weight
               // NB: currently setting the value to *one less* than what was requested
               //     to work around weird Skia behavior that returns something nonlinearly
               //     weighted in many cases (but not for ±1 of that value). This makes it so
@@ -349,29 +379,46 @@ impl FontLibrary {
               let coords = [ Coordinate { axis: param.tag, value } ];
               let v_pos = VariationPosition { coordinates: &coords };
               let args = FontArguments::new().set_variation_design_position(v_pos);
-              let face = match font.clone_with_arguments(&args) {
-                Some(face) => face,
-                None => {
-                  // If cloning with arguments fails, fall back to original font
-                  font.clone()
-                }
-              };
 
-              let mut dynamic = TypefaceFontProvider::new();
-              dynamic.register_typeface(face, alias.as_deref());
+              if let Some(face) = font.clone_with_arguments(&args) {
+                // maintain the user-defined family alias (if applicable)
+                let alias = self.fonts.iter().find_map(|(orig, alias)|
+                  if Typeface::equal(font, orig) { alias.clone() } else { None }
+                );
 
-              let mut collection = FontCollection::new();
-              collection.set_default_font_manager(self.mgr.clone(), None);
-              collection.set_asset_font_manager(Some(dynamic.into()));
-              self.collection_cache.insert(key, collection.clone());
-              return collection
+                // add the font to the dynamic font mgr
+                dynamic.register_typeface(face, alias.as_deref());
+              }
             }
           }
         }
-      }
 
-      // if the matched font wasn't variable, then just return the standard collection
-      self.font_collection()
+        // Build a new collection with all fonts (generics + user fonts) as assets,
+        // and the instantiated variable fonts as the dynamic layer
+        let mut assets = TypefaceFontProvider::new();
+        for (font, alias) in &self.generics {
+          assets.register_typeface(font.clone(), alias.as_deref());
+        }
+        for (font, alias) in &self.fonts {
+          assets.register_typeface(font.clone(), alias.as_deref());
+        }
+
+        let mut style_set = assets.match_family("system-ui");
+        let default_fam = match style_set.count() > 1 {
+          true => style_set.match_style(FontStyle::default()),
+          false => self.mgr.legacy_make_typeface(None, FontStyle::default())
+        }.map(|f| f.family_name());
+
+        let mut collection = FontCollection::new();
+        collection.set_default_font_manager(self.mgr.clone(), default_fam.as_deref());
+        collection.set_asset_font_manager(Some(assets.into()));
+        collection.set_dynamic_font_manager(Some(dynamic.into()));
+        self.collection_cache.put(key, collection.clone());
+        collection
+      } else {
+        // if the matched font wasn't variable, then just return the standard collection
+        self.font_collection()
+      }
     }
 
     /// Add a font from a file path
@@ -382,16 +429,17 @@ impl FontLibrary {
         let bytes = fs::read(path)
             .map_err(|e| SkiaGraphicsError::font_error(format!("{}: \"{}\"", e, path.display())))?;
 
-        #[cfg(target_os = "windows")]
+        // Decode WOFF/WOFF2 compressed fonts to raw TrueType/OpenType format
+        // that Skia can understand. This uses allsorts for cross-platform support.
         let bytes = {
-            fn decode_woff(bytes: &Vec<u8>) -> Option<Vec<u8>> {
-                let woff = ReadScope::new(&bytes).read::<WoffFont>().ok()?;
+            fn decode_woff(bytes: &[u8]) -> Option<Vec<u8>> {
+                let woff = ReadScope::new(bytes).read::<WoffFont>().ok()?;
                 let tags = woff.table_tags()?;
                 whole_font(&woff, &tags).ok()
             }
 
-            fn decode_woff2(bytes: &Vec<u8>) -> Option<Vec<u8>> {
-                let woff2 = ReadScope::new(&bytes).read::<Woff2Font>().ok()?;
+            fn decode_woff2(bytes: &[u8]) -> Option<Vec<u8>> {
+                let woff2 = ReadScope::new(bytes).read::<Woff2Font>().ok()?;
                 let tables = woff2.table_provider(0).ok()?;
                 let tags = tables.table_tags()?;
                 whole_font(&tables, &tags).ok()
@@ -436,13 +484,38 @@ impl FontLibrary {
     }
 
 
-    /// Clear all dynamically loaded fonts
+    /// Clear all dynamically loaded fonts and reset generic font family mappings
     pub fn reset(&mut self) {
         self.fonts.clear();
+        self.generics.clear();
         self.collection = None;
-        self.collection_cache.drain();
+        self.collection_cache.clear();
     }
-    
+
+    /// Get the number of dynamically loaded fonts
+    ///
+    /// Returns the count of fonts that have been loaded via add_font_file,
+    /// use_font, or use_font_as methods.
+    pub fn font_count(&self) -> usize {
+        self.fonts.len()
+    }
+
+    /// Get the number of generic font family mappings
+    ///
+    /// Returns the count of typefaces mapped to generic family names
+    /// (serif, sans-serif, monospace, system-ui).
+    pub fn generic_count(&self) -> usize {
+        self.generics.len()
+    }
+
+    /// Check if the font collection has been initialized
+    ///
+    /// Returns true if the internal FontCollection has been created,
+    /// which happens lazily on first font operation.
+    pub fn is_collection_initialized(&self) -> bool {
+        self.collection.is_some()
+    }
+
     // Additional methods for compatibility with original API
     
     /// Get details about a font family (compatibility method)

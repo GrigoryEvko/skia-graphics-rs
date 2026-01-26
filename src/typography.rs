@@ -63,7 +63,7 @@ impl Typesetter {
     );
 
     // prevent SkParagraph from faking the font style if the match isn't the requested weight/slant
-    let fams:Vec<String> = char_style.font_families().iter().map(|s| s.to_string()).collect();
+    let fams:Vec<String> = char_style.font_families().iter().map(ToString::to_string).collect();
     if let Some(matched) = self.typefaces.clone().find_typefaces(&fams, char_style.font_style()).first(){
       char_style.set_font_style(matched.font_style());
     }
@@ -301,13 +301,41 @@ impl FontSpec {
 }
 
 
-/// Get the weight range supported by a variable font
+/// Get the weight range supported by a variable font.
+///
+/// Extracts the weight (wght) axis range from a variable font's design parameters
+/// and returns a list of supported weight values at 100-unit intervals.
+///
+/// # Returns
+///
+/// A vector of weight values (e.g., [100, 200, 300, ..., 900]) supported by the font.
+/// Returns an empty vector for non-variable fonts or fonts without a weight axis.
+///
+/// # Note
+///
+/// Per OpenType spec, axis tags must be exactly 4 ASCII bytes. Malformed fonts
+/// with invalid axis tags will have those axes skipped with a debug warning.
 pub fn typeface_wght_range(font:&Typeface) -> Vec<i32>{
   let mut wghts = vec![];
   if let Some(params) = font.variation_design_parameters(){
     for param in params {
-      let chars = vec![param.tag.a(), param.tag.b(), param.tag.c(), param.tag.d()];
-      let tag = String::from_utf8(chars).unwrap_or_default();
+      let bytes = [param.tag.a(), param.tag.b(), param.tag.c(), param.tag.d()];
+
+      // OpenType axis tags must be exactly 4 printable ASCII characters (0x20-0x7E)
+      // Non-ASCII bytes indicate a malformed font - skip this axis
+      if !bytes.iter().all(|&b| b.is_ascii() && (0x20..=0x7E).contains(&b)) {
+        #[cfg(debug_assertions)]
+        eprintln!(
+          "Warning: Font '{}' has invalid variation axis tag bytes: {:?}",
+          font.family_name(),
+          bytes
+        );
+        continue;
+      }
+
+      // Safe: we verified all bytes are ASCII above
+      let tag = String::from_utf8(bytes.to_vec()).unwrap();
+
       let (min, max) = (param.min as i32, param.max as i32);
       if tag == "wght"{
         let mut val = min;
@@ -442,20 +470,40 @@ pub fn from_text_baseline(mode:Baseline) -> String{
 }
 
 impl Baseline {
-  /// Get the baseline offset for text rendering
+  /// Get the baseline offset for text rendering.
+  ///
+  /// Returns the vertical offset from the alphabetic baseline to the requested baseline.
+  /// Positive values move the baseline down, negative values move it up.
+  ///
+  /// # Implementation Notes
+  ///
+  /// Per the Canvas 2D specification:
+  /// - `bottom`: The bottom of the em square (typographic descent)
+  /// - `ideographic`: The ideographic-under baseline from the font's OpenType BASE table
+  ///
+  /// **Known Limitation**: Skia's FontMetrics does not expose ideographic baseline
+  /// information from OpenType tables. Currently, `Ideographic` falls back to using
+  /// descent (same as `Bottom`), which matches Chromium's fallback behavior when
+  /// the font doesn't provide explicit ideographic baseline data. For proper CJK
+  /// baseline handling, OpenType BASE table access would be required.
+  ///
+  /// Reference: Chromium's TextMetrics::GetFontBaseline implementation
+  /// <https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/html/canvas/text_metrics.cc>
   pub fn get_offset(&self, style:&TextStyle) -> f32 {
     let FontMetrics{mut ascent, mut descent, ..} = style.font_metrics();
     ascent -= style.baseline_shift();  // offsets are defined relative to the alphabetic baseline, so
     descent -= style.baseline_shift(); // compensate for any other textBaseline setting
 
-    // see TextMetrics::GetFontBaseline from Chromium for reference:
-    // https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/html/canvas/text_metrics.cc#L34
     match self {
       Baseline::Top => -ascent,
       Baseline::Hanging => -ascent * 0.8,
       Baseline::Middle => -(ascent + descent) / 2.0,
       Baseline::Alphabetic => 0.0,
-      Baseline::Bottom | Baseline::Ideographic => -descent,
+      Baseline::Bottom => -descent,
+      // TODO: Use font's ideographic baseline from OpenType BASE table when available.
+      // Skia's FontMetrics doesn't expose this, so we fall back to descent.
+      // This matches Chromium's fallback when IdeographicBaseline() is not available.
+      Baseline::Ideographic => -descent,
     }
   }
 }
@@ -496,6 +544,9 @@ impl DecorationStyle {
   }
 
   /// Create a DecorationStyle from individual parameters
+  ///
+  /// Returns None if the setting is invalid (empty CSS or failed color parsing).
+  /// This matches the original behavior where invalid settings are silently ignored.
   pub fn new(
         line: &str,
         style: &str,
@@ -503,11 +554,17 @@ impl DecorationStyle {
         size: Option<Spacing>,
         css: String,
     ) -> Option<Self> {
+        // if the setting is invalid, it should just be ignored
+        if css.is_empty() || color.is_none() {
+            return None;
+        }
+
         let ty = match line {
             "underline" => TextDecoration::UNDERLINE,
             "overline" => TextDecoration::OVERLINE,
             "line-through" => TextDecoration::LINE_THROUGH,
-            "none" | _ => return Some(DecorationStyle::default()),
+            "none" => return Some(DecorationStyle::default()),
+            _ => return Some(DecorationStyle::default()),
         };
 
         let style = match style {
@@ -515,7 +572,8 @@ impl DecorationStyle {
             "dotted" => TextDecorationStyle::Dotted,
             "dashed" => TextDecorationStyle::Dashed,
             "double" => TextDecorationStyle::Double,
-            "solid" | _ => TextDecorationStyle::Solid,
+            "solid" => TextDecorationStyle::Solid,
+            _ => TextDecorationStyle::Solid,
         };
 
         // As of skia_safe 0.78.2, `Gaps` mode is too buggy
@@ -569,10 +627,11 @@ impl Spacing {
       _ => self.px_size
     }
   }
+}
 
-  /// Convert to a CSS string representation
-  pub fn to_string(&self) -> String{
-    format!("{}{}", self.raw_size, self.unit)
+impl std::fmt::Display for Spacing {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(f, "{}{}", self.raw_size, self.unit)
   }
 }
 

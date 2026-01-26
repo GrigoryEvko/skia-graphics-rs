@@ -41,6 +41,7 @@ impl TestCanvas {
     }
     
     /// Get a mutable reference to the context
+    #[allow(dead_code)]
     pub fn ctx(&mut self) -> &mut skia_graphics_rs::Context2D {
         self.canvas.get_context_2d()
     }

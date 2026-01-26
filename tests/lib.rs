@@ -170,8 +170,8 @@ mod api_compliance_tests {
         // Test drawing operations exist
         ctx.fill_rect(10.0, 10.0, 50.0, 50.0);
         ctx.stroke_rect(70.0, 10.0, 50.0, 50.0);
-        ctx.fill_text("Hello", 10.0, 100.0);
-        ctx.stroke_text("World", 10.0, 120.0);
+        ctx.fill_text("Hello", 10.0, 100.0, None);
+        ctx.stroke_text("World", 10.0, 120.0, None);
         
         // Test transformation operations
         ctx.save();

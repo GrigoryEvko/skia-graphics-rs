@@ -14,7 +14,7 @@ use skia_safe::{
   canvas::SrcRectConstraint::Strict,
   path_utils::fill_path_with_paint,
   font_style::{FontStyle, Width},
-  path::FillType,
+  PathFillType,
   paint::{Cap, Join},
 };
 use crate::Path2D;
@@ -45,6 +45,19 @@ pub enum PatternSource<'a> {
     ImageData(&'a ImageData),
     /// Create pattern from another Context2D
     Context(&'a mut Context2D),
+}
+
+/// Attributes describing the context configuration
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ContextAttributes {
+  /// Whether the canvas contains an alpha channel
+  pub alpha: bool,
+  /// Whether the canvas is desynchronized from the display
+  pub desynchronized: bool,
+  /// The color space of the canvas ("srgb", "display-p3", "rec2020")
+  pub color_space: String,
+  /// Whether the canvas will be read frequently
+  pub will_read_frequently: bool,
 }
 
 /// The main 2D drawing context
@@ -117,7 +130,15 @@ impl Default for State {
       .set_stroke_width(1.0)
       .set_style(PaintStyle::Fill);
 
-    let graf_style = ParagraphStyle::new();
+    // Define canonical default values for text properties
+    let default_text_align = skia_safe::textlayout::TextAlign::Start;
+    let default_text_direction = skia_safe::textlayout::TextDirection::LTR;
+
+    // Create graf_style and sync with State's source-of-truth values
+    let mut graf_style = ParagraphStyle::new();
+    graf_style.set_text_align(default_text_align);
+    graf_style.set_text_direction(default_text_direction);
+
     let mut char_style = TextStyle::new();
     char_style.set_font_size(10.0);
 
@@ -153,8 +174,8 @@ impl Default for State {
       char_style,
       graf_style,
       text_baseline: Baseline::Alphabetic,
-      text_align: skia_safe::textlayout::TextAlign::Start,
-      text_direction: skia_safe::textlayout::TextDirection::LTR,
+      text_align: default_text_align,
+      text_direction: default_text_direction,
       letter_spacing: Spacing::default(),
       word_spacing: Spacing::default(),
       text_decoration: DecorationStyle::default(),
@@ -166,14 +187,21 @@ impl Default for State {
 }
 
 impl State {
-  /// Get typography settings from current state
+  /// Get typography settings from current state.
+  ///
+  /// State fields `text_align` and `text_direction` are the source of truth.
+  /// This method syncs them to the cloned `graf_style` to ensure consistency.
   pub fn typography(&self) -> (TextStyle, ParagraphStyle, DecorationStyle, Baseline, bool) {
     let mut char_style = self.char_style.clone(); // use font size & style to calculate spacing
     char_style.set_word_spacing(self.word_spacing.in_px(char_style.font_size()));
     char_style.set_letter_spacing(self.letter_spacing.in_px(char_style.font_size()));
     char_style.set_baseline_shift(self.text_baseline.get_offset(&char_style));
 
-    let mut graf_style = self.graf_style.clone(); // inherit align & ltr/rtl settings
+    // Clone graf_style and sync text_align/text_direction from State (source of truth)
+    let mut graf_style = self.graf_style.clone();
+    graf_style.set_text_align(self.text_align);
+    graf_style.set_text_direction(self.text_direction);
+
     let font_families = char_style.font_families(); // consult proper metrics for height & leading defaults
 
     if self.text_wrap{
@@ -298,7 +326,7 @@ impl Context2D {
         let mut layer_paint = paint.clone();
         layer_paint.set_blend_mode(BlendMode::SrcOver);
         let mut layer_recorder = PictureRecorder::new();
-        layer_recorder.begin_recording(self.bounds, None);
+        layer_recorder.begin_recording(self.bounds, true);
         if let Some(layer) = layer_recorder.recording_canvas() {
           // draw the dropshadow (if applicable)
           render_shadow(layer, &layer_paint);
@@ -337,7 +365,7 @@ impl Context2D {
   /// Transform a list of coordinates using the current transformation matrix
   pub fn map_points(&self, coords:&[f32]) -> Vec<Point>{
     coords.chunks_exact(2)
-          .map(|pair| self.state.matrix.map_xy(pair[0], pair[1]))
+          .map(|pair| self.state.matrix.map_point((pair[0], pair[1])))
           .collect()
   }
 
@@ -392,13 +420,13 @@ impl Context2D {
   }
 
   /// Draw a path with the specified style and fill rule
-  pub fn draw_path(&mut self, path:Option<Path>, style:PaintStyle, rule:Option<FillType>){
+  pub fn draw_path(&mut self, path:Option<Path>, style:PaintStyle, rule:Option<PathFillType>){
     let mut path = path.unwrap_or_else(|| {
       // the current path has already incorporated its transform state
       let inverse = self.state.matrix.invert().unwrap_or_default();
       self.path.transform(&inverse).path
     });
-    path.set_fill_type(rule.unwrap_or(FillType::Winding));
+    path.set_fill_type(rule.unwrap_or(PathFillType::Winding));
 
     // if path will fill the whole canvas and paint/blend are fully opaque...
     if matches!(style, PaintStyle::Fill | PaintStyle::StrokeAndFill) &&
@@ -462,11 +490,23 @@ impl Context2D {
   }
 
   /// Set clipping path with the specified fill rule
-  pub fn clip_path(&mut self, path: Option<Path>, rule:FillType){
-    let mut clip = match path{
+  ///
+  /// Per the HTML Canvas spec, clipping with an empty path is a no-op.
+  /// An empty path has no subpaths and therefore cannot restrict the drawing region.
+  /// The clip path must be transformed by the current transformation matrix to
+  /// ensure correct intersection with previously set clips.
+  pub fn clip_path(&mut self, path: Option<Path>, rule:PathFillType){
+    let clip = match path{
       Some(path) => path.with_transform(&self.state.matrix),
-      None => self.path.transform(&self.state.matrix).path
+      None => self.path.path.with_transform(&self.state.matrix)
     };
+
+    // Per spec: clipping with an empty path should be a no-op
+    if clip.is_empty() {
+      return;
+    }
+
+    let mut clip = clip;
     clip.set_fill_type(rule);
 
     // update the clip with the intersection of the new path, unless it's larger than
@@ -485,10 +525,10 @@ impl Context2D {
   }
 
   /// Test if a point is inside a path
-  pub fn hit_test_path(&mut self, path: &mut Path, point:impl Into<Point>, rule:Option<FillType>, style: PaintStyle) -> bool {
+  pub fn hit_test_path(&mut self, path: &mut Path, point:impl Into<Point>, rule:Option<PathFillType>, style: PaintStyle) -> bool {
     let point = point.into();
     let point = self.in_local_coordinates(point.x, point.y);
-    let rule = rule.unwrap_or(FillType::Winding);
+    let rule = rule.unwrap_or(PathFillType::Winding);
     let prev_rule = path.fill_type();
     path.set_fill_type(rule);
 
@@ -551,7 +591,7 @@ impl Context2D {
       };
       canvas.save();
       canvas.clip_rect(dst_rect, ClipOp::Intersect, true);
-      canvas.draw_picture(&picture, Some(&matrix), paint);
+      canvas.draw_picture(picture, Some(&matrix), paint);
       canvas.restore();
     });
   }
@@ -657,24 +697,53 @@ impl Context2D {
   }
 
   /// Measure text dimensions and return detailed metrics
-  pub fn measure_text(&mut self, text: &str, width:Option<f32>) -> serde_json::Value{
+  ///
+  /// The optional `width` parameter constrains text wrapping when measuring multi-line text.
+  /// This affects the calculated metrics for text that would wrap at the specified width.
+  pub fn measure_text(&mut self, text: &str, width: Option<f32>) -> serde_json::Value {
     Typesetter::new(&self.state, text, width).metrics()
   }
 
-  /// Get text as a path outline (returns Path2D for Canvas API compatibility)
-  pub fn outline_text(&self, text:&str, x: f32, y: f32, width:Option<f32>) -> crate::path::Path2D {
+  /// Get text as a path outline at the origin (0, 0)
+  ///
+  /// This matches the original skia-canvas API signature. For custom positioning,
+  /// use `outline_text_at` instead.
+  pub fn outline_text(&self, text: &str, width: Option<f32>) -> crate::path::Path2D {
+    self.outline_text_at(text, 0.0, 0.0, width)
+  }
+
+  /// Get text as a path outline at a specific position
+  ///
+  /// This is an extended version of `outline_text` that allows specifying
+  /// the x, y coordinates for the text origin.
+  pub fn outline_text_at(&self, text: &str, x: f32, y: f32, width: Option<f32>) -> crate::path::Path2D {
     let path = Typesetter::new(&self.state, text, width).path((x, y));
     crate::path::Path2D { path }
   }
 
-  /// Create a paint object for drawing operations
+  /// Create a paint object for drawing operations.
+  ///
+  /// This method prepares a Paint object with the current drawing state applied,
+  /// including fill/stroke style, filters, alpha, and stroke properties.
+  ///
+  /// # Stroke Property Application (HTML5 Canvas Spec Compliance)
+  ///
+  /// Per the WHATWG Canvas spec, strokeText() and stroke operations MUST use
+  /// the current lineWidth, lineCap, lineJoin, and miterLimit values. We explicitly
+  /// apply these properties here to ensure spec compliance, even though the setters
+  /// also update self.state.paint. This defensive approach guarantees correct
+  /// behavior for all stroke operations including strokeText().
+  ///
+  /// Reference: https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-stroketext
   pub fn paint_for_drawing(&mut self, style:PaintStyle) -> Paint{
     let mut paint = self.state.paint.clone();
     self.state.filter.mix_into(&mut paint, self.state.matrix, false);
     self.state.dye(style).mix_into(&mut paint, self.state.global_alpha, self.state.image_filter);
     paint.set_style(style);
-    
-    // Apply line styling properties when stroking
+
+    // Apply line styling properties when stroking (per HTML5 Canvas spec).
+    // This ensures strokeText() and all stroke operations correctly use
+    // the current lineWidth, lineCap, lineJoin, and miterLimit values.
     if style == PaintStyle::Stroke || style == PaintStyle::StrokeAndFill {
       paint.set_stroke_width(self.state.stroke_width);
       paint.set_stroke_cap(self.state.line_cap);
@@ -736,12 +805,12 @@ impl Context2D {
         if almost_zero(scale.width) {
           sigma.x = 0.0;
         } else {
-          sigma.x /= scale.width as f32;
+          sigma.x /= scale.width;
         }
         if almost_zero(scale.height) {
           sigma.y = 0.0;
         } else {
-          sigma.y /= scale.height as f32;
+          sigma.y /= scale.height;
         }
       }
     }
@@ -796,7 +865,7 @@ impl Context2D {
   }
   
   /// Fill the current path with the specified fill rule (HTML5 Canvas API compatible)
-  pub fn fill_with_rule(&mut self, fill_rule: FillType) {
+  pub fn fill_with_rule(&mut self, fill_rule: PathFillType) {
     self.draw_path(None, PaintStyle::Fill, Some(fill_rule));
   }
   
@@ -807,11 +876,11 @@ impl Context2D {
   
   /// Clip to the current path (HTML5 Canvas API compatible)
   pub fn clip(&mut self) {
-    self.clip_path(None, FillType::Winding);
+    self.clip_path(None, PathFillType::Winding);
   }
-  
+
   /// Clip to the current path with the specified fill rule (HTML5 Canvas API compatible)
-  pub fn clip_with_rule(&mut self, fill_rule: FillType) {
+  pub fn clip_with_rule(&mut self, fill_rule: PathFillType) {
     self.clip_path(None, fill_rule);
   }
   
@@ -821,7 +890,7 @@ impl Context2D {
   }
   
   /// Fill a specific path with the specified fill rule (HTML5 Canvas API compatible)
-  pub fn fill_path_with_rule(&mut self, path: &Path2D, fill_rule: FillType) {
+  pub fn fill_path_with_rule(&mut self, path: &Path2D, fill_rule: PathFillType) {
     self.draw_path(Some(path.path.clone()), PaintStyle::Fill, Some(fill_rule));
   }
   
@@ -1007,7 +1076,7 @@ impl Context2D {
   }
   
   /// Test if a point is inside the current path with a specific fill rule (HTML5 Canvas API compatible)
-  pub fn is_point_in_path_with_rule(&mut self, x: f32, y: f32, fill_rule: FillType) -> bool {
+  pub fn is_point_in_path_with_rule(&mut self, x: f32, y: f32, fill_rule: PathFillType) -> bool {
     self.hit_test_path(&mut self.path.path.clone(), (x, y), Some(fill_rule), PaintStyle::Fill)
   }
   
@@ -1046,7 +1115,7 @@ impl Context2D {
       Content::Bitmap(sk_image) => {
         self.draw_image(sk_image, &src_rect, &dst_rect);
       },
-      Content::Vector(picture) => {
+      Content::Vector(picture, _) => {
         self.draw_picture(picture, &src_rect, &dst_rect);
       },
       _ => {} // Can't draw loading or broken images
@@ -1131,6 +1200,21 @@ impl Context2D {
     // Reset the canvas
     self.recorder.borrow_mut().restore();
   }
+  
+  /// Check if the rendering context has been lost (always returns false for now)
+  pub fn is_context_lost(&self) -> bool {
+    false // Context loss is not implemented in this implementation
+  }
+  
+  /// Get the context attributes used when creating the context
+  pub fn get_context_attributes(&self) -> ContextAttributes {
+    ContextAttributes {
+      alpha: true,
+      desynchronized: false,
+      color_space: "srgb".to_string(),
+      will_read_frequently: false,
+    }
+  }
 
   /// Save the current graphics state (returns self for chaining)
   pub fn save(&mut self) -> &mut Self {
@@ -1177,11 +1261,16 @@ impl Context2D {
   }
   
   /// Apply a transformation matrix (HTML5 Canvas API compatible)
+  ///
+  /// Canvas API matrix layout:
+  /// ```text
+  /// [a c e]   [scaleX  skewX  transX]
+  /// [b d f] = [skewY   scaleY transY]
+  /// [0 0 1]   [0       0      1     ]
+  /// ```
+  ///
+  /// Skia from_affine expects: [scaleX, skewY, skewX, scaleY, transX, transY]
   pub fn transform(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> &mut Self {
-    // Create a matrix from the given parameters
-    // [a c e]
-    // [b d f]
-    // [0 0 1]
     let matrix = Matrix::from_affine(&[a, b, c, d, e, f]);
     self.state.matrix = Matrix::concat(&self.state.matrix, &matrix);
     self.with_recorder(|mut recorder| {
@@ -1191,6 +1280,15 @@ impl Context2D {
   }
   
   /// Set the transformation matrix directly (HTML5 Canvas API compatible)
+  ///
+  /// Canvas API matrix layout:
+  /// ```text
+  /// [a c e]   [scaleX  skewX  transX]
+  /// [b d f] = [skewY   scaleY transY]
+  /// [0 0 1]   [0       0      1     ]
+  /// ```
+  ///
+  /// Skia from_affine expects: [scaleX, skewY, skewX, scaleY, transX, transY]
   pub fn set_transform(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> &mut Self {
     self.state.matrix = Matrix::from_affine(&[a, b, c, d, e, f]);
     self.with_recorder(|mut recorder| {
@@ -1248,15 +1346,15 @@ impl Context2D {
     self
   }
   
-  /// Fill text at the specified position
-  pub fn fill_text(&mut self, text: &str, x: f32, y: f32) -> &mut Self {
-    self.draw_text(text, x, y, None, PaintStyle::Fill);
+  /// Fill text at the specified position with optional maximum width
+  pub fn fill_text(&mut self, text: &str, x: f32, y: f32, max_width: Option<f32>) -> &mut Self {
+    self.draw_text(text, x, y, max_width, PaintStyle::Fill);
     self
   }
   
-  /// Stroke text at the specified position
-  pub fn stroke_text(&mut self, text: &str, x: f32, y: f32) -> &mut Self {
-    self.draw_text(text, x, y, None, PaintStyle::Stroke);
+  /// Stroke text at the specified position with optional maximum width
+  pub fn stroke_text(&mut self, text: &str, x: f32, y: f32, max_width: Option<f32>) -> &mut Self {
+    self.draw_text(text, x, y, max_width, PaintStyle::Stroke);
     self
   }
   
@@ -1273,6 +1371,21 @@ impl Context2D {
     self
   }
   
+  /// Set the fill style from a CSS color string
+  pub fn set_fill_style_string(&mut self, css_color: &str) -> &mut Self {
+    self.set_fill_style(Dye::from(css_color))
+  }
+  
+  /// Set the fill style from RGBA color components
+  pub fn set_fill_style_color(&mut self, r: u8, g: u8, b: u8, a: u8) -> &mut Self {
+    self.set_fill_style(Dye::Color(Color::from_argb(a, r, g, b)))
+  }
+  
+  /// Set the fill style from a gradient
+  pub fn set_fill_style_gradient(&mut self, gradient: &CanvasGradient) -> &mut Self {
+    self.set_fill_style(Dye::Gradient(gradient.clone()))
+  }
+  
   /// Get the current stroke style
   pub fn stroke_style(&self) -> &Dye {
     &self.state.stroke_style
@@ -1282,6 +1395,16 @@ impl Context2D {
   pub fn set_stroke_style(&mut self, dye: Dye) -> &mut Self {
     self.state.stroke_style = dye;
     self
+  }
+  
+  /// Set the stroke style from a CSS color string
+  pub fn set_stroke_style_string(&mut self, css_color: &str) -> &mut Self {
+    self.set_stroke_style(Dye::from(css_color))
+  }
+  
+  /// Set the stroke style from RGBA color components
+  pub fn set_stroke_style_color(&mut self, r: u8, g: u8, b: u8, a: u8) -> &mut Self {
+    self.set_stroke_style(Dye::Color(Color::from_argb(a, r, g, b)))
   }
   
   /// Get the current line width
@@ -1308,7 +1431,7 @@ impl Context2D {
   /// Set the global alpha (returns self for chaining)
   pub fn set_global_alpha(&mut self, alpha: f32) -> &mut Self {
     // Only set if value is in valid range [0.0, 1.0]
-    if alpha >= 0.0 && alpha <= 1.0 {
+    if (0.0..=1.0).contains(&alpha) {
       self.state.global_alpha = alpha;
     }
     // Invalid values are ignored (keep previous value)
@@ -1708,6 +1831,151 @@ impl Context2D {
     self
   }
 
+  /// Create a projection matrix for perspective transforms.
+  ///
+  /// This method returns a DOMMatrix that can simulate perspective effects or other
+  /// distortions by mapping the four corners of a source coordinate space to an
+  /// arbitrary quadrilateral.
+  ///
+  /// # Arguments
+  ///
+  /// * `dst_points` - Destination quad points. Accepts 2, 4, or 8 coordinates:
+  ///   - 2 values `[w, h]`: Creates rect from (0,0) to (w, h)
+  ///   - 4 values `[l, t, r, b]`: Creates rect from edges
+  ///   - 8 values `[x1, y1, x2, y2, x3, y3, x4, y4]`: Four corner points
+  ///
+  /// * `src_points` - Optional source (basis) quad points. Same format as dst_points.
+  ///   - If None or empty, uses canvas bounds as the basis
+  ///   - 2 values `[w, h]`: Creates rect from (0,0) to (w, h)
+  ///   - 4 values `[l, t, r, b]`: Creates rect from edges
+  ///   - 8 values `[x1, y1, x2, y2, x3, y3, x4, y4]`: Four corner points
+  ///
+  /// # Returns
+  ///
+  /// A `DOMMatrix` containing the projection transformation, or an error if
+  /// the points are invalid or a projection cannot be computed.
+  ///
+  /// # Example
+  ///
+  /// ```no_run
+  /// use skia_graphics_rs::Canvas;
+  ///
+  /// let mut canvas = Canvas::new(512.0, 512.0).unwrap();
+  /// let ctx = canvas.get_context_2d();
+  ///
+  /// // Create a trapezoid projection for vanishing point effect
+  /// let quad = [
+  ///     512.0 * 0.33, 256.0,   // upper left
+  ///     512.0 * 0.66, 256.0,   // upper right
+  ///     512.0, 512.0 * 0.9,    // bottom right
+  ///     0.0, 512.0 * 0.9,      // bottom left
+  /// ];
+  ///
+  /// if let Ok(matrix) = ctx.create_projection(&quad, None) {
+  ///     ctx.set_transform_matrix(&matrix);
+  ///     // Drawing commands will now have perspective effect
+  /// }
+  /// ```
+  pub fn create_projection(&self, dst_points: &[f32], src_points: Option<&[f32]>) -> Result<DOMMatrix, String> {
+    // Convert destination points to quad
+    let dst_quad = self.points_to_quad(dst_points)?;
+
+    // Convert source points to quad, defaulting to canvas bounds
+    let src_quad = match src_points {
+      Some(pts) if !pts.is_empty() => self.points_to_quad_with_default(pts)?,
+      _ => self.bounds.to_quad().to_vec(),
+    };
+
+    // Validate that both quads have the same number of points
+    if src_quad.len() != dst_quad.len() {
+      return Err(format!(
+        "Source and destination quads must have the same number of points (got {} and {})",
+        src_quad.len(), dst_quad.len()
+      ));
+    }
+
+    // Create the projection matrix using poly_to_poly
+    match Matrix::from_poly_to_poly(&src_quad, &dst_quad) {
+      Some(projection) => {
+        // Convert the 3x3 Skia matrix to DOMMatrix
+        // Skia matrix layout: [scaleX, skewX, transX, skewY, scaleY, transY, persp0, persp1, persp2]
+        // For perspective projections, we need to handle the full 3x3 matrix
+
+        // Check if this is a perspective (non-affine) transform
+        let persp0 = projection.persp_x();
+        let persp1 = projection.persp_y();
+        let persp2 = projection[8]; // perspective scale
+
+        if persp0.abs() < 1e-10 && persp1.abs() < 1e-10 && (persp2 - 1.0).abs() < 1e-10 {
+          // Affine transform - can use simple 2D DOMMatrix
+          Ok(DOMMatrix::from_2d(
+            projection.scale_x(),
+            projection.skew_y(),
+            projection.skew_x(),
+            projection.scale_y(),
+            projection.translate_x(),
+            projection.translate_y(),
+          ))
+        } else {
+          // Perspective transform - need full 4x4 matrix representation
+          // Map Skia's 3x3 to a 4x4 homogeneous matrix
+          let values: [f32; 16] = [
+            projection.scale_x(),   projection.skew_y(),    0.0, persp0,           // col 0
+            projection.skew_x(),    projection.scale_y(),   0.0, persp1,           // col 1
+            0.0,                    0.0,                    1.0, 0.0,              // col 2
+            projection.translate_x(), projection.translate_y(), 0.0, persp2,       // col 3
+          ];
+
+          DOMMatrix::from_float32_array(&values)
+        }
+      },
+      None => Err("Could not compute projection matrix for the given points".to_string()),
+    }
+  }
+
+  /// Convert point coordinates to a quad (4 points).
+  ///
+  /// Handles the following formats:
+  /// - 2 values `[w, h]`: Rectangle from (0,0) to (w, h)
+  /// - 4 values `[l, t, r, b]`: Rectangle from edges
+  /// - 8 values `[x1, y1, x2, y2, x3, y3, x4, y4]`: Four corner points
+  fn points_to_quad(&self, points: &[f32]) -> Result<Vec<Point>, String> {
+    match points.len() {
+      2 => {
+        // Implicit (0,0) origin with (w, h) size
+        let rect = Rect::from_wh(points[0], points[1]);
+        Ok(rect.to_quad().to_vec())
+      },
+      4 => {
+        // Four edges: left, top, right, bottom
+        let rect = Rect::new(points[0], points[1], points[2], points[3]);
+        Ok(rect.to_quad().to_vec())
+      },
+      8 => {
+        // Four corner points
+        Ok(vec![
+          Point::new(points[0], points[1]),
+          Point::new(points[2], points[3]),
+          Point::new(points[4], points[5]),
+          Point::new(points[6], points[7]),
+        ])
+      },
+      n => Err(format!(
+        "Expected 2, 4, or 8 coordinates for quad (got {})",
+        n
+      )),
+    }
+  }
+
+  /// Convert point coordinates to a quad, allowing 0 points to mean "use canvas bounds".
+  fn points_to_quad_with_default(&self, points: &[f32]) -> Result<Vec<Point>, String> {
+    if points.is_empty() {
+      Ok(self.bounds.to_quad().to_vec())
+    } else {
+      self.points_to_quad(points)
+    }
+  }
+
 }
 
 impl Clone for Context2D {
@@ -1776,6 +2044,36 @@ impl From<&str> for Dye {
       Some(color) => Dye::Color(color),
       None => Dye::Color(Color::BLACK), // Default to black for invalid colors
     }
+  }
+}
+
+impl From<String> for Dye {
+  fn from(css_color: String) -> Self {
+    Dye::from(css_color.as_str())
+  }
+}
+
+impl From<Color> for Dye {
+  fn from(color: Color) -> Self {
+    Dye::Color(color)
+  }
+}
+
+impl From<CanvasGradient> for Dye {
+  fn from(gradient: CanvasGradient) -> Self {
+    Dye::Gradient(gradient)
+  }
+}
+
+impl From<CanvasPattern> for Dye {
+  fn from(pattern: CanvasPattern) -> Self {
+    Dye::Pattern(pattern)
+  }
+}
+
+impl From<CanvasTexture> for Dye {
+  fn from(texture: CanvasTexture) -> Self {
+    Dye::Texture(texture)
   }
 }
 

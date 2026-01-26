@@ -44,24 +44,25 @@ pub mod event;
 
 // Re-export important Skia types for convenience
 pub use skia_safe::{
-    Color, Point, Rect, Size, Matrix, 
+    Color, Point, Rect, Size, Matrix,
     PaintStyle, BlendMode, ClipOp,
     ColorType, ColorSpace, AlphaType,
-    path::FillType,
+    PathFillType,
     font_style::{FontStyle, Weight, Width, Slant},
+    paint::{Cap, Join},
 };
 
 // Re-export main types
-pub use canvas::Canvas;
-pub use context::Context2D;
+pub use canvas::{Canvas, CanvasOptions};
+pub use context::{Context2D, ContextAttributes, Dye, PatternSource};
 pub use path::Path2D;
-pub use image::{Image, ImageData};
+pub use image::{Image, ImageData, Content};
 pub use image_loader::ImageLoader;
-pub use event::{EventEmitter, EventData};
+pub use event::{EventEmitter, EventData, ListenerId};
 pub use gradient::CanvasGradient;
 pub use pattern::CanvasPattern;
 pub use texture::CanvasTexture;
-pub use filter::Filter;
+pub use filter::{Filter, FilterQuality, ImageFilter};
 pub use font_library::{FontLibrary, FontInfo, FamilyDetails};
 pub use typography::{Typesetter, FontSpec, Baseline, DecorationStyle, Spacing};
 pub use dom_matrix::{DOMMatrix, DOMPoint, DOMRect};
@@ -83,20 +84,32 @@ pub use error::{SkiaGraphicsError, Result};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Initialize the graphics library
-/// 
+///
 /// This function should be called once at the start of your application.
 /// It sets up thread pools and other global state.
+///
+/// # Environment Variables
+///
+/// - `SKIA_GRAPHICS_THREADS`: Number of threads for the Rayon thread pool
+/// - `SKIA_CANVAS_THREADS`: Legacy name, supported for backward compatibility
+///
+/// If both are set, `SKIA_GRAPHICS_THREADS` takes precedence.
 pub fn init() -> Result<()> {
-    // Set up custom thread pool if SKIA_GRAPHICS_THREADS is set
-    if let Ok(value) = std::env::var("SKIA_GRAPHICS_THREADS") {
-        if let Ok(num) = value.parse::<usize>() {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(num)
-                .build_global()
-                .map_err(|e| SkiaGraphicsError::other(format!("Failed to initialize thread pool: {}", e)))?;
-        }
+    // Set up custom thread pool if thread count is specified via environment variable.
+    // Check new name first, then fall back to old name for backward compatibility
+    // with users migrating from skia-canvas.
+    let thread_count = std::env::var("SKIA_GRAPHICS_THREADS")
+        .or_else(|_| std::env::var("SKIA_CANVAS_THREADS"))
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+
+    if let Some(num) = thread_count {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num)
+            .build_global()
+            .map_err(|e| SkiaGraphicsError::other(format!("Failed to initialize thread pool: {}", e)))?;
     }
-    
+
     Ok(())
 }
 
@@ -105,7 +118,7 @@ pub fn gpu_available() -> bool {
     #[cfg(any(feature = "metal", feature = "vulkan"))]
     {
         // Check if GPU backend is actually available at runtime
-        RenderingEngine::GPU.supported()
+        RenderingEngine::GPU.selectable()
     }
     #[cfg(not(any(feature = "metal", feature = "vulkan")))]
     {

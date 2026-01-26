@@ -8,18 +8,20 @@ use crate::gpu::RenderingEngine;
 use crate::error::{Result, SkiaGraphicsError, validation};
 
 /// Canvas for 2D graphics operations.
-/// 
+///
 /// A Canvas represents a drawing surface with configurable dimensions and rendering properties.
 /// It can be used to create graphics contexts and export images in various formats.
 pub struct Canvas {
     /// Canvas width in pixels
     pub width: f32,
-    /// Canvas height in pixels  
+    /// Canvas height in pixels
     pub height: f32,
     /// Text contrast setting for font rendering
     pub text_contrast: f64,
     /// Text gamma setting for font rendering
     pub text_gamma: f64,
+    /// Whether GPU was manually disabled by user
+    pub gpu_disabled: bool,
     /// Graphics rendering engine (GPU or CPU)
     engine: Option<RenderingEngine>,
     /// Collection of rendering contexts (pages)
@@ -33,6 +35,8 @@ pub struct CanvasOptions {
     pub text_contrast: f64,
     /// Text gamma for font rendering
     pub text_gamma: f64,
+    /// Enable GPU acceleration (true by default)
+    pub gpu: bool,
 }
 
 impl Default for CanvasOptions {
@@ -40,6 +44,7 @@ impl Default for CanvasOptions {
         Self {
             text_contrast: 0.0,
             text_gamma: 1.4,
+            gpu: true,
         }
     }
 }
@@ -49,16 +54,22 @@ impl CanvasOptions {
     pub fn new() -> Self {
         Self::default()
     }
-    
+
     /// Set text contrast (builder pattern)
     pub fn with_text_contrast(mut self, contrast: f64) -> Self {
         self.text_contrast = contrast;
         self
     }
-    
+
     /// Set text gamma (builder pattern)
     pub fn with_text_gamma(mut self, gamma: f64) -> Self {
         self.text_gamma = gamma;
+        self
+    }
+
+    /// Enable or disable GPU acceleration (builder pattern)
+    pub fn with_gpu(mut self, gpu: bool) -> Self {
+        self.gpu = gpu;
         self
     }
 }
@@ -99,6 +110,7 @@ impl Canvas {
             height,
             text_contrast: options.text_contrast,
             text_gamma,
+            gpu_disabled: !options.gpu,
             engine: None,
             contexts: Vec::new(),
         })
@@ -145,7 +157,7 @@ impl Canvas {
     
     /// Get the current rendering engine
     pub fn engine(&mut self) -> RenderingEngine {
-        self.engine.get_or_insert_with(RenderingEngine::default).clone()
+        *self.engine.get_or_insert_with(RenderingEngine::default)
     }
     
     /// Set the rendering engine
@@ -155,13 +167,15 @@ impl Canvas {
                 "Rendering engine {:?} is not supported on this platform", engine
             )));
         }
+        // Track whether user manually disabled GPU (selected CPU)
+        self.gpu_disabled = matches!(engine, RenderingEngine::CPU);
         self.engine = Some(engine);
         Ok(())
     }
     
     /// Get detailed engine status information
     pub fn engine_status(&mut self) -> serde_json::Value {
-        let mut details = self.engine().status();
+        let mut details = self.engine().status(self.gpu_disabled);
         details["textContrast"] = json!(self.text_contrast);
         details["textGamma"] = json!(self.text_gamma);
         details
@@ -180,26 +194,32 @@ impl Canvas {
     #[cfg(feature = "async")]
     pub async fn to_buffer(&mut self, pages: Vec<crate::context::Context2D>, options: ExportOptions) -> Result<Vec<u8>> {
         use crate::context::page::PageSequence;
-        
+
+        // Validate dimensions before export - zero dimensions are not allowed for export
+        validation::validate_dimensions_for_export(self.width, self.height)?;
+
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
             .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
             .collect();
         let mut pages = PageSequence::from(page_vec, self.engine());
         pages.materialize(&self.engine(), &options);
-        
+
         let result = if options.format == "pdf" && pages.len() > 1 {
             pages.as_pdf(options)
         } else {
             pages.first().encoded_as(options, pages.engine)
         };
-        
+
         result.map_err(|e| SkiaGraphicsError::export_error(e.to_string()))
     }
     
     /// Export canvas to buffer synchronously
     pub fn to_buffer_sync(&mut self, pages: Vec<crate::context::Context2D>, options: ExportOptions) -> Result<Vec<u8>> {
         use crate::context::page::PageSequence;
-        
+
+        // Validate dimensions before export - zero dimensions are not allowed for export
+        validation::validate_dimensions_for_export(self.width, self.height)?;
+
         if pages.is_empty() {
             // If no pages provided, create one from the canvas itself
             let engine = self.engine();
@@ -209,18 +229,18 @@ impl Canvas {
             return pages.first().encoded_as(options, pages.engine)
                 .map_err(|e| SkiaGraphicsError::export_error(e.to_string()));
         }
-        
+
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
             .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
             .collect();
         let pages = PageSequence::from(page_vec, self.engine());
-        
+
         let result = if options.format == "pdf" && pages.len() > 1 {
             pages.as_pdf(options)
         } else {
             pages.first().encoded_as(options, pages.engine)
         };
-        
+
         result.map_err(|e| SkiaGraphicsError::export_error(e.to_string()))
     }
     
@@ -228,67 +248,76 @@ impl Canvas {
     #[cfg(feature = "async")]
     pub async fn save<P: AsRef<Path>>(&mut self, pages: Vec<crate::context::Context2D>, file_path: P, options: ExportOptions) -> Result<()> {
         use crate::context::page::PageSequence;
-        
+
+        // Validate dimensions before export - zero dimensions are not allowed for export
+        validation::validate_dimensions_for_export(self.width, self.height)?;
+
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
             .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
             .collect();
         let mut pages = PageSequence::from(page_vec, self.engine());
         pages.materialize(&self.engine(), &options);
-        
+
         let file_path = file_path.as_ref().to_string_lossy();
-        
+
         let result = if options.format == "pdf" {
             pages.write_pdf(&file_path, options)
         } else {
             pages.write_image(&file_path, options)
         };
-        
+
         result.map_err(|e| SkiaGraphicsError::export_error(format!("I/O Error: {}", e)))
     }
     
     /// Save canvas to file synchronously
     pub fn save_sync<P: AsRef<Path>>(&mut self, pages: Vec<crate::context::Context2D>, file_path: P, options: ExportOptions) -> Result<()> {
         use crate::context::page::PageSequence;
-        
+
+        // Validate dimensions before export - zero dimensions are not allowed for export
+        validation::validate_dimensions_for_export(self.width, self.height)?;
+
         // If no pages provided, use the current context
         let pages_to_export = if pages.is_empty() {
             vec![self.get_context_2d().clone()]
         } else {
             pages
         };
-        
+
         let page_vec: Vec<crate::context::page::Page> = pages_to_export.iter()
             .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
             .collect();
         let pages = PageSequence::from(page_vec, self.engine());
         let file_path = file_path.as_ref().to_string_lossy();
-        
+
         let result = if options.format == "pdf" {
             pages.write_pdf(&file_path, options)
         } else {
             pages.write_image(&file_path, options)
         };
-        
+
         result.map_err(|e| SkiaGraphicsError::export_error(format!("I/O Error: {}", e)))
     }
     
     /// Save image sequence to files
     pub fn save_sequence<P: AsRef<Path>>(
-        &mut self, 
-        pages: Vec<crate::context::Context2D>, 
-        name_pattern: P, 
-        padding: Option<f32>, 
+        &mut self,
+        pages: Vec<crate::context::Context2D>,
+        name_pattern: P,
+        padding: Option<f32>,
         options: ExportOptions
     ) -> Result<()> {
         use crate::context::page::PageSequence;
-        
+
+        // Validate dimensions before export - zero dimensions are not allowed for export
+        validation::validate_dimensions_for_export(self.width, self.height)?;
+
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
             .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
             .collect();
         let pages = PageSequence::from(page_vec, self.engine());
         let name_pattern = name_pattern.as_ref().to_string_lossy();
         let padding = padding.unwrap_or(-1.0);
-        
+
         pages.write_sequence(&name_pattern, padding, options)
             .map_err(|e| SkiaGraphicsError::export_error(format!("I/O Error: {}", e)))
     }
@@ -333,11 +362,16 @@ impl Canvas {
     }
     
     /// Check if GPU rendering is enabled
+    ///
+    /// Returns true only if GPU was not manually disabled AND engine is GPU
     pub fn gpu(&mut self) -> bool {
-        matches!(self.engine(), RenderingEngine::GPU)
+        !self.gpu_disabled && matches!(self.engine(), RenderingEngine::GPU)
     }
-    
+
     /// Set GPU rendering mode
+    ///
+    /// When disabled, sets gpu_disabled flag to track manual user preference.
+    /// The gpu_disabled flag is updated by set_engine() only if the engine change succeeds.
     pub fn set_gpu(&mut self, enabled: bool) -> Result<()> {
         let engine = if enabled {
             RenderingEngine::GPU
@@ -423,16 +457,19 @@ impl Canvas {
     #[cfg(feature = "async")]
     pub async fn to_data_url(&mut self, format: &str, options: ExportOptions) -> Result<String> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        
+
+        // Validate dimensions before export - zero dimensions are not allowed for export
+        validation::validate_dimensions_for_export(self.width, self.height)?;
+
         let pages = if self.contexts.is_empty() {
             vec![crate::context::Context2D::new(self.width, self.height)]
         } else {
             self.contexts.clone()
         };
-        
+
         let mut opts = options;
         opts.format = format.to_string();
-        
+
         let buffer = self.to_buffer(pages, opts).await?;
         let mime = match format {
             "png" => "image/png",
@@ -441,23 +478,26 @@ impl Canvas {
             "svg" => "image/svg+xml",
             _ => "application/octet-stream",
         };
-        
+
         Ok(format!("data:{};base64,{}", mime, STANDARD.encode(&buffer)))
     }
     
     /// Convert canvas to data URL synchronously
     pub fn to_data_url_sync(&mut self, format: &str, options: ExportOptions) -> Result<String> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
-        
+
+        // Validate dimensions before export - zero dimensions are not allowed for export
+        validation::validate_dimensions_for_export(self.width, self.height)?;
+
         let pages = if self.contexts.is_empty() {
             vec![crate::context::Context2D::new(self.width, self.height)]
         } else {
             self.contexts.clone()
         };
-        
+
         let mut opts = options;
         opts.format = format.to_string();
-        
+
         let buffer = self.to_buffer_sync(pages, opts)?;
         let mime = match format {
             "png" => "image/png",
@@ -466,15 +506,19 @@ impl Canvas {
             "svg" => "image/svg+xml",
             _ => "application/octet-stream",
         };
-        
+
         Ok(format!("data:{};base64,{}", mime, STANDARD.encode(&buffer)))
     }
     
     /// Clear the entire canvas by resetting its content
+    ///
+    /// Clears all pages/contexts by painting the full canvas area with transparent pixels.
+    /// This matches the HTML5 Canvas API behavior where clearRect clears to transparent black.
     pub fn clear(&mut self) {
-        // Clearing is done by creating a new context, which starts fresh
-        // This matches the HTML Canvas behavior where changing size clears content
-        // We don't actually need to do anything here as context creation handles this
+        // Clear all contexts/pages using clear_rect with full canvas dimensions
+        for ctx in &mut self.contexts {
+            ctx.clear_rect(0.0, 0.0, self.width, self.height);
+        }
     }
     
     /// Get canvas size as a tuple (width, height)
@@ -490,6 +534,7 @@ impl Default for Canvas {
             height: 150.0,
             text_contrast: 0.0,
             text_gamma: 1.4,
+            gpu_disabled: false,
             engine: None,
             contexts: Vec::new(),
         }
@@ -499,31 +544,38 @@ impl Default for Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[test]
     fn test_canvas_creation() {
         let canvas = Canvas::new(800.0, 600.0).unwrap();
         assert_eq!(canvas.width(), 800.0);
         assert_eq!(canvas.height(), 600.0);
     }
-    
+
     #[test]
     fn test_canvas_validation() {
+        // Negative dimensions should be rejected
         assert!(Canvas::new(-100.0, 200.0).is_err());
         assert!(Canvas::new(100.0, -200.0).is_err());
+        // Zero dimensions are ALLOWED (matching HTML Canvas spec)
+        // but export operations will fail
+        assert!(Canvas::new(0.0, 200.0).is_ok());
+        assert!(Canvas::new(100.0, 0.0).is_ok());
+        assert!(Canvas::new(0.0, 0.0).is_ok());
     }
-    
+
     #[test]
     fn test_canvas_options() {
         let options = CanvasOptions {
             text_contrast: 0.5,
             text_gamma: 2.0,
+            gpu: true,
         };
         let canvas = Canvas::with_options(400.0, 300.0, options).unwrap();
         assert_eq!(canvas.text_contrast, 0.5);
         assert_eq!(canvas.text_gamma, 2.0);
     }
-    
+
     #[test]
     fn test_size_setters() {
         let mut canvas = Canvas::default();
@@ -531,8 +583,21 @@ mod tests {
         canvas.set_height(400.0).unwrap();
         assert_eq!(canvas.width(), 500.0);
         assert_eq!(canvas.height(), 400.0);
-        
+
+        // Negative dimensions should be rejected
         assert!(canvas.set_width(-100.0).is_err());
         assert!(canvas.set_height(-100.0).is_err());
+        // Zero dimensions are ALLOWED (matching HTML Canvas spec)
+        assert!(canvas.set_width(0.0).is_ok());
+        assert!(canvas.set_height(0.0).is_ok());
+    }
+
+    #[test]
+    fn test_zero_dimension_export_fails() {
+        let mut canvas = Canvas::new(0.0, 100.0).unwrap();
+        let result = canvas.to_png(vec![]);
+        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("non-zero"), "Error should mention non-zero: {}", error);
     }
 }

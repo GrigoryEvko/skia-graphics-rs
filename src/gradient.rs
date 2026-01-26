@@ -57,16 +57,23 @@ impl Gradient {
     }
 
     /// Add a color stop at the specified offset
-    /// 
+    ///
     /// Maintains sorted order of color stops by offset value.
+    /// Note: NaN values in offsets will trigger a debug assertion but are treated
+    /// as equal in release builds to prevent panics.
     fn add_stop(&mut self, offset: f32, color: Color) {
         let stops = self.get_stops();
 
         // Find insertion point to keep stops sorted
+        // Uses unwrap_or_else with debug_assert for NaN detection during development
+        // while maintaining safe fallback behavior in release builds
         let idx = stops
             .binary_search_by(|n| {
                 let val = n - f32::EPSILON;
-                val.partial_cmp(&offset).unwrap_or(std::cmp::Ordering::Equal)
+                val.partial_cmp(&offset).unwrap_or_else(|| {
+                    debug_assert!(false, "NaN value in gradient color stop offset: existing={}, new={}", n, offset);
+                    std::cmp::Ordering::Equal
+                })
             })
             .unwrap_or_else(|x| x);
             
@@ -87,10 +94,40 @@ impl Gradient {
     }
 }
 
-/// A canvas gradient that can be used as a fill or stroke style
-/// 
-/// CanvasGradient represents a gradient pattern that can be applied to drawing operations.
+/// A canvas gradient that can be used as a fill or stroke style.
+///
+/// `CanvasGradient` represents a gradient pattern that can be applied to drawing operations.
 /// It supports linear, radial, and conic gradients with customizable color stops.
+///
+/// # Memory Model
+///
+/// Unlike the JavaScript Canvas API where gradients use shared mutable state (`Rc<RefCell<>>`),
+/// this pure Rust implementation uses direct ownership. This is an intentional design choice
+/// that aligns with Rust's ownership principles and avoids shared mutable state.
+///
+/// ## Implications
+///
+/// - Gradients are **cloned** when assigned to fill/stroke styles, not shared
+/// - Modifying a gradient after assignment does **not** affect previously assigned styles
+/// - This provides thread-safety and eliminates runtime borrow checking overhead
+///
+/// ## Usage Patterns
+///
+/// ```rust
+/// use skia_graphics_rs::{CanvasGradient, Color};
+///
+/// // Create and configure a gradient
+/// let mut gradient = CanvasGradient::linear(0.0, 0.0, 100.0, 100.0);
+/// gradient.add_color_stop(0.0, Color::RED)?;
+/// gradient.add_color_stop(1.0, Color::BLUE)?;
+///
+/// // Clone for reuse - modifications to original won't affect the clone
+/// let gradient2 = gradient.clone();
+///
+/// // If you need shared mutable state (rare), wrap in Arc<RwLock<>>:
+/// // let shared = Arc::new(RwLock::new(gradient));
+/// # Ok::<(), skia_graphics_rs::error::SkiaGraphicsError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct CanvasGradient {
     gradient: Gradient,

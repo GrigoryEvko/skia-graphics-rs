@@ -74,12 +74,12 @@ mod handles_bad_arguments_for {
         assert_eq!(c.width(), w);
         assert_eq!(c.height(), h);
 
-        // Zero dimensions
+        // Zero dimensions ARE allowed at creation (matches original JS behavior)
         let c = Canvas::new(0.0, 0.0).unwrap();
         assert_eq!(c.width(), 0.0);
         assert_eq!(c.height(), 0.0);
 
-        // Negative width should use default
+        // Negative width should be rejected, use fallback
         let c = Canvas::new(-99.0, 123.0).unwrap_or_else(|_| Canvas::new(w, 123.0).unwrap());
         assert_eq!(c.width(), w);
         assert_eq!(c.height(), 123.0);
@@ -417,7 +417,7 @@ mod can_create_async {
             ctx.fill_rect(0.0, 0.0, width, height);
             ctx.set_fill_style("white".into());
             ctx.set_text_align(skia_safe::textlayout::TextAlign::Center);
-            ctx.fill_text(&(i + 1).to_string(), width / 2.0, height / 2.0);
+            ctx.fill_text(&(i + 1).to_string(), width / 2.0, height / 2.0, None);
         }
         
         let path = format!("{}/multipage.pdf", tmp.path().display());
@@ -522,25 +522,22 @@ mod can_create_async {
             ctx.set_fill_style("lightskyblue".into());
             ctx.fill_rect(0.0, 0.0, width, height);
         }
-        
+
         // Invalid path should fail
         let deep_path = format!("{}/deep/path/that/does/not/exist.pdf", tmp.path().display());
         let result = canvas.save_as_pdf(vec![], &deep_path);
         assert!(result.is_err());
-        
-        // Canvas with zero dimension
-        canvas.set_width(0.0).unwrap();
-        canvas.set_height(128.0).unwrap();
-        assert_eq!(canvas.width(), 0.0);
-        assert_eq!(canvas.height(), 128.0);
-        
-        let path = format!("{}/zeroed.png", tmp.path().display());
-        let result = canvas.save_as_png(vec![], &path);
-        // Should handle zero dimension gracefully (might succeed or fail depending on implementation)
-        // Original expects error with "must be non-zero"
-        if result.is_err() {
-            // Good, matched expected behavior
-        }
+
+        // Setting zero width is allowed (matches HTML Canvas spec)
+        let result = canvas.set_width(0.0);
+        assert!(result.is_ok(), "Zero width should be allowed at set time");
+
+        // But export with zero dimension should fail with "must be non-zero" error
+        let zeroed_path = format!("{}/zeroed.png", tmp.path().display());
+        let result = canvas.save_as_png(vec![], &zeroed_path);
+        assert!(result.is_err(), "Export with zero dimension should fail");
+        let error_msg = result.unwrap_err().to_string();
+        assert!(error_msg.contains("non-zero"), "Error should mention 'non-zero': {}", error_msg);
     }
 }
 

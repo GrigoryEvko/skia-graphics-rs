@@ -9,7 +9,7 @@ use test_utils::*;
 use skia_graphics_rs::Path2D;
 use skia_graphics_rs::context::Dye;
 use skia_safe::{PathOp, Matrix};
-use skia_safe::path::FillType;
+use skia_safe::PathFillType;
 
 #[test]
 fn test_path2d_initialization_no_arguments() {
@@ -402,7 +402,7 @@ fn test_path2d_boolean_operations() {
     let xor_result = a.op(&b, PathOp::XOR);
     if let Ok(c) = xor_result {
         test_canvas.scrub();
-        test_canvas.ctx().fill_path_with_rule(&c, FillType::EvenOdd);
+        test_canvas.ctx().fill_path_with_rule(&c, PathFillType::EvenOdd);
         assert_eq!(test_canvas.pixel(60, 20), BLACK);
         assert_eq!(test_canvas.pixel(20, 60), BLACK);
         assert_eq!(test_canvas.pixel(60, 60), CLEAR);
@@ -410,7 +410,7 @@ fn test_path2d_boolean_operations() {
         assert_eq!(test_canvas.pixel(60, 100), BLACK);
         
         test_canvas.scrub();
-        test_canvas.ctx().fill_path_with_rule(&c, FillType::Winding);
+        test_canvas.ctx().fill_path_with_rule(&c, PathFillType::Winding);
         assert_eq!(test_canvas.pixel(60, 60), BLACK);
     }
 }
@@ -434,7 +434,7 @@ fn test_path2d_path_effects() {
     assert!(!transformed_path.is_empty());
     
     // Test simplify
-    let simplified = original.simplify(FillType::Winding);
+    let simplified = original.simplify(PathFillType::Winding);
     assert!(!simplified.is_empty());
     
     // Test rounding

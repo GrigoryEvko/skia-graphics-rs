@@ -7,7 +7,7 @@
 mod test_utils;
 use skia_graphics_rs::{Path2D, Point};
 use skia_safe::{PathOp, Matrix};
-use skia_safe::path::FillType;
+use skia_safe::PathFillType;
 use std::f32::consts::PI;
 
 #[test]
@@ -224,7 +224,7 @@ fn test_path2d_transformations() {
     assert!(!transformed_path.is_empty());
     
     // Test simplify
-    let simplified = original.simplify(FillType::Winding);
+    let simplified = original.simplify(PathFillType::Winding);
     assert!(!simplified.is_empty());
 }
 
@@ -264,16 +264,16 @@ fn test_path2d_fill_type() {
     
     // Test default fill type
     let initial_fill_type = path.fill_type();
-    assert_eq!(initial_fill_type, FillType::Winding, "Default fill type should be Winding");
+    assert_eq!(initial_fill_type, PathFillType::Winding, "Default fill type should be Winding");
     
     // Test setting fill type with chaining
-    path.set_fill_type(FillType::EvenOdd);
-    assert_eq!(path.fill_type(), FillType::EvenOdd);
+    path.set_fill_type(PathFillType::EvenOdd);
+    assert_eq!(path.fill_type(), PathFillType::EvenOdd);
     
     // Test chaining
-    path.set_fill_type(FillType::Winding)
+    path.set_fill_type(PathFillType::Winding)
         .add_circle(50.0, 50.0, 25.0);
-    assert_eq!(path.fill_type(), FillType::Winding);
+    assert_eq!(path.fill_type(), PathFillType::Winding);
 }
 
 #[test]
@@ -313,13 +313,13 @@ fn test_path2d_svg_operations() {
 fn test_path2d_interpolation() {
     let rect = Path2D::rectangle(0.0, 0.0, 100.0, 100.0);
     let circle = Path2D::circle(50.0, 50.0, 50.0);
-    
+
     // Test interpolation between paths
     // Note: interpolation may fail if paths have different structures
     let interpolated_result = rect.interpolate(&circle, 0.5);
-    // It's ok if this fails - paths may have incompatible structures
-    // Just test that it doesn't panic
-    let _ = interpolated_result;
+    // Interpolation returns Result - should fail for incompatible paths
+    // Just test that it doesn't panic and returns an appropriate error
+    assert!(interpolated_result.is_err(), "Interpolation between incompatible paths should return Err");
 }
 
 #[test]

@@ -6,59 +6,226 @@ use std::fmt;
 use skia_safe::{Paint, Matrix, Point, Color, MaskFilter, ImageFilter as SkImageFilter,
                 BlurStyle, FilterMode, MipmapMode, SamplingOptions, TileMode, ColorSpace,
                 image_filters, color_filters, table_color_filter};
-
 use crate::utils::*;
 use crate::error::{Result, SkiaGraphicsError};
 
-/// Parse a CSS length value (e.g. "10px", "2em")
+/// Parse CSS filter functions with proper handling of nested parentheses.
+/// Returns vector of (filter_name, arguments) tuples.
+///
+/// Standard regex with `[^)]*` fails on nested parens like
+/// `drop-shadow(10px 10px rgba(0,0,0,0.5))` because it stops at the first `)`
+/// inside rgba(). This parser tracks parenthesis depth for correct extraction.
+fn parse_filter_functions(css: &str) -> Vec<(&str, &str)> {
+    let mut results = Vec::new();
+    let bytes = css.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // Skip non-alphabetic characters
+        while i < bytes.len() && !bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i >= bytes.len() { break; }
+
+        // Read filter name (alphanumeric and hyphens)
+        let name_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        let name_end = i;
+
+        // Skip whitespace before opening paren
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+
+        // Check for opening paren
+        if i < bytes.len() && bytes[i] == b'(' {
+            i += 1; // consume '('
+            let args_start = i;
+            let mut depth = 1;
+
+            // Find matching closing paren by tracking depth
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 { i += 1; }
+            }
+
+            let args_end = i;
+            if i < bytes.len() { i += 1; } // consume final ')'
+
+            let name = &css[name_start..name_end];
+            let args = &css[args_start..args_end];
+            results.push((name, args));
+        }
+    }
+
+    results
+}
+
+/// Parse drop-shadow arguments with proper handling of functional colors.
+/// CSS syntax: drop-shadow(offset-x offset-y [blur-radius] [color])
+///
+/// Color can be: #hex, rgb(), rgba(), hsl(), hsla(), or named color.
+/// Blur defaults to 0 when omitted per CSS spec.
+/// Color defaults to black when omitted (CSS uses currentColor, we use black).
+fn parse_drop_shadow(args: &str) -> Option<(f32, f32, f32, Color)> {
+    let args = args.trim();
+    if args.is_empty() {
+        return None;
+    }
+
+    // Find where color function starts (rgb, hsl, or hex notation)
+    let color_func_start = args.find("rgb")
+        .or_else(|| args.find("hsl"))
+        .or_else(|| args.find('#'));
+
+    let (lengths_part, color_part) = match color_func_start {
+        Some(idx) => (args[..idx].trim(), Some(&args[idx..])),
+        None => {
+            // No function/hex color found - check for named color at the end
+            // Named colors appear as the last whitespace-separated token
+            let parts: Vec<&str> = args.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let last = *parts.last().unwrap();
+                // A named color: not starting with digit/sign/dot, not parseable as length
+                let starts_numeric = last.chars().next()
+                    .map(|c| c.is_ascii_digit() || c == '-' || c == '+' || c == '.')
+                    .unwrap_or(false);
+
+                if !starts_numeric && parse_length(last).is_none() && css_to_color(last).is_some() {
+                    // Last part is a named color
+                    let color_start = args.rfind(last).unwrap();
+                    (args[..color_start].trim(), Some(last))
+                } else {
+                    (args, None)
+                }
+            } else {
+                (args, None)
+            }
+        }
+    };
+
+    // Parse length values (x, y, optional blur)
+    let lengths: Vec<f32> = lengths_part
+        .split_whitespace()
+        .filter_map(parse_length)
+        .collect();
+
+    // Need at least x and y offsets
+    if lengths.len() < 2 {
+        return None;
+    }
+
+    let x = lengths[0];
+    let y = lengths[1];
+    let blur = lengths.get(2).copied().unwrap_or(0.0);
+
+    let color = color_part
+        .and_then(css_to_color)
+        .unwrap_or(Color::BLACK);
+
+    Some((x, y, blur, color))
+}
+
+/// Default base font size in pixels for em/rem conversion.
+/// This matches the CSS default and browser standard.
+const DEFAULT_EM_SIZE: f32 = 16.0;
+
+/// Parse a CSS length value with full unit support.
+///
+/// Supported units: px, pt, pc, in, cm, mm, em, rem
+///
+/// Conversion factors based on CSS specification (96 DPI reference):
+/// - 1in = 96px
+/// - 1cm = 96/2.54px (~37.795px)
+/// - 1mm = 96/25.4px (~3.78px)
+/// - 1pt = 96/72px (~1.333px)
+/// - 1pc = 96/6px (16px)
+/// - 1em = current font size (defaults to 16px)
+/// - 1rem = root font size (always 16px)
+///
+/// **Limitation**: `em` units are converted assuming 16px base font size.
+/// For accurate `em` conversion with a known font size, use [`parse_length_with_em_size`].
 fn parse_length(s: &str) -> Option<f32> {
+    parse_length_with_em_size(s, DEFAULT_EM_SIZE)
+}
+
+/// Parse a CSS length value with configurable em size.
+///
+/// Identical to [`parse_length`] but allows specifying the base font size
+/// for `em` unit conversion. This enables accurate conversion when the
+/// current font size is known.
+///
+/// # Arguments
+/// * `s` - The CSS length string to parse (e.g., "10px", "1.5em", "2rem")
+/// * `em_size` - The current font size in pixels for `em` conversion
+///
+/// # Returns
+/// The length converted to pixels, or `None` if parsing fails.
+///
+/// # Example
+/// ```ignore
+/// // With 20px font size, 2em = 40px
+/// assert_eq!(parse_length_with_em_size("2em", 20.0), Some(40.0));
+/// // rem always uses root (16px), regardless of em_size
+/// assert_eq!(parse_length_with_em_size("2rem", 20.0), Some(32.0));
+/// ```
+fn parse_length_with_em_size(s: &str, em_size: f32) -> Option<f32> {
     let s = s.trim();
     if s.ends_with("px") {
         s.trim_end_matches("px").parse().ok()
+    } else if s.ends_with("pt") {
+        // 1pt = 96/72 px = 1.333... px
+        s.trim_end_matches("pt").parse::<f32>().ok().map(|v| v * 96.0 / 72.0)
+    } else if s.ends_with("pc") {
+        // 1pc = 96/6 px = 16px
+        s.trim_end_matches("pc").parse::<f32>().ok().map(|v| v * 16.0)
+    } else if s.ends_with("in") {
+        s.trim_end_matches("in").parse::<f32>().ok().map(|v| v * 96.0)
+    } else if s.ends_with("cm") {
+        s.trim_end_matches("cm").parse::<f32>().ok().map(|v| v * 96.0 / 2.54)
+    } else if s.ends_with("mm") {
+        s.trim_end_matches("mm").parse::<f32>().ok().map(|v| v * 96.0 / 25.4)
+    } else if s.ends_with("rem") {
+        // rem is relative to root element font size, conventionally 16px
+        s.trim_end_matches("rem").parse::<f32>().ok()
+            .map(|v| v * DEFAULT_EM_SIZE)
     } else if s.ends_with("em") {
-        s.trim_end_matches("em").parse::<f32>().ok().map(|v| v * 16.0)
+        // em is relative to current element's font size
+        s.trim_end_matches("em").parse::<f32>().ok()
+            .map(|v| v * em_size)
     } else {
+        // Unitless value, treat as pixels
         s.parse().ok()
     }
 }
 
-/// Parse a CSS angle value (e.g. "90deg", "1.57rad")
+/// Parse a CSS angle value (e.g. "90deg", "1.57rad", "100grad", "0.25turn")
+/// Supported units:
+/// - deg: degrees (360 per full circle)
+/// - rad: radians (2*PI per full circle)
+/// - grad: gradians (400 per full circle)
+/// - turn: turns (1 per full circle)
 fn parse_angle(s: &str) -> Option<f32> {
     let s = s.trim();
     if s.ends_with("deg") {
         s.trim_end_matches("deg").parse().ok()
     } else if s.ends_with("rad") {
-        s.trim_end_matches("rad").parse::<f32>().ok().map(|v| v.to_degrees())
+        s.trim_end_matches("rad").parse::<f32>().ok().map(f32::to_degrees)
+    } else if s.ends_with("grad") {
+        // 400 gradians = 360 degrees
+        s.trim_end_matches("grad").parse::<f32>().ok()
+            .map(|v| 360.0 * v / 400.0)
     } else if s.ends_with("turn") {
         s.trim_end_matches("turn").parse::<f32>().ok().map(|v| v * 360.0)
     } else {
         // Default to degrees
         s.parse().ok()
-    }
-}
-
-/// Parse a CSS color value
-fn parse_color(s: &str) -> Option<Color> {
-    // Simple color parsing - could be expanded
-    match s.trim() {
-        "black" => Some(Color::BLACK),
-        "white" => Some(Color::WHITE),
-        "red" => Some(Color::RED),
-        "green" => Some(Color::GREEN),
-        "blue" => Some(Color::BLUE),
-        "transparent" => Some(Color::TRANSPARENT),
-        s if s.starts_with('#') => {
-            // Parse hex color
-            if s.len() == 7 {
-                let r = u8::from_str_radix(&s[1..3], 16).ok()?;
-                let g = u8::from_str_radix(&s[3..5], 16).ok()?;
-                let b = u8::from_str_radix(&s[5..7], 16).ok()?;
-                Some(Color::from_rgb(r, g, b))
-            } else {
-                None
-            }
-        }
-        _ => None
     }
 }
 
@@ -96,9 +263,11 @@ pub struct LastFilter {
 
 impl LastFilter {
   fn match_scale(&self, matrix:Matrix) -> Option<Self> {
-    if self.matrix.scale_x() == matrix.scale_x() && self.matrix.scale_y() == matrix.scale_y(){
+    const EPSILON: f32 = 0.00001;
+    if (self.matrix.scale_x() - matrix.scale_x()).abs() < EPSILON &&
+       (self.matrix.scale_y() - matrix.scale_y()).abs() < EPSILON {
       Some(self.clone())
-    }else{
+    } else {
       None
     }
   }
@@ -131,18 +300,14 @@ impl Filter {
     }
 
     let mut specs = Vec::new();
-    let filter_re = regex::Regex::new(r"(\w+[-\w]*)\s*\(([^)]*)\)").map_err(|e| SkiaGraphicsError::FilterError(e.to_string()))?;
-    
-    for cap in filter_re.captures_iter(css) {
-      let name = &cap[1];
-      let args = &cap[2];
-      
+
+    for (name, args) in parse_filter_functions(css) {
       match name {
         "blur" => {
           let value = parse_length(args.trim()).unwrap_or(0.0);
-          specs.push(FilterSpec::Plain { 
-            name: name.to_string(), 
-            value 
+          specs.push(FilterSpec::Plain {
+            name: name.to_string(),
+            value
           });
         }
         "brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate" | "sepia" => {
@@ -151,33 +316,24 @@ impl Filter {
           } else {
             args.trim().parse::<f32>().unwrap_or(1.0)
           };
-          specs.push(FilterSpec::Plain { 
-            name: name.to_string(), 
-            value 
+          specs.push(FilterSpec::Plain {
+            name: name.to_string(),
+            value
           });
         }
         "hue-rotate" => {
           let value = parse_angle(args.trim()).unwrap_or(0.0);
-          specs.push(FilterSpec::Plain { 
-            name: name.to_string(), 
-            value 
+          specs.push(FilterSpec::Plain {
+            name: name.to_string(),
+            value
           });
         }
         "drop-shadow" => {
-          let parts: Vec<&str> = args.split_whitespace().collect();
-          if parts.len() >= 3 {
-            let x = parse_length(parts[0]).unwrap_or(0.0);
-            let y = parse_length(parts[1]).unwrap_or(0.0);
-            let blur = parse_length(parts[2]).unwrap_or(0.0);
-            let color = if parts.len() > 3 {
-              parse_color(&parts[3..].join(" ")).unwrap_or(Color::BLACK)
-            } else {
-              Color::BLACK
-            };
-            specs.push(FilterSpec::Shadow { 
-              offset: Point::new(x, y), 
-              blur, 
-              color 
+          if let Some((x, y, blur, color)) = parse_drop_shadow(args) {
+            specs.push(FilterSpec::Shadow {
+              offset: Point::new(x, y),
+              blur,
+              color
             });
           }
         }
@@ -186,15 +342,10 @@ impl Filter {
         }
       }
     }
-    
+
     Ok(Filter::new(css, &specs))
   }
   
-  /// Convert the filter back to CSS string
-  pub fn to_string(&self) -> String {
-    self.css.clone()
-  }
-
   /// Apply filters to a paint object
   pub fn mix_into<'a>(&mut self, paint:&'a mut Paint, matrix:Matrix, raster:bool) -> &'a mut Paint {
     let filters = self.filters_for(matrix, raster);
@@ -248,7 +399,7 @@ impl Filter {
               let mut ramp = [0u8; 256];
               for (i, val) in ramp.iter_mut().take(256).enumerate() {
                 let orig = i as f32;
-                *val = (127.0 + amt * orig - (127.0 * amt )) as u8;
+                *val = (127.0 + amt * orig - (127.0 * amt)).clamp(0.0, 255.0) as u8;
               }
               let table = Some(&ramp);
               if let Some(color_table) = color_filters::table_argb(None, table, table, table){

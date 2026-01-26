@@ -29,8 +29,8 @@ use super::{VK_FORMATS, to_sk_format};
 
 pub struct VulkanRenderer{
     window: Arc<Window>,
+    cache: RenderCache, // must be listed before backend to ensure proper drop order
     backend: VulkanBackend,
-    cache: RenderCache,
 }
 
 impl VulkanRenderer {
@@ -157,7 +157,7 @@ impl VulkanRenderer {
             .unwrap()
         };
 
-        Self{window, backend:VulkanBackend::new(queue, swapchain), cache:RenderCache::default()}
+        Self{window, cache:RenderCache::default(), backend:VulkanBackend::new(queue, swapchain)}
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -171,10 +171,12 @@ impl VulkanRenderer {
         let dpr = self.window.scale_factor() as f32;
 
         self.backend.render_frame(&self.window, &props, |canvas|{
-            // draw raster background
-            canvas.clear(matte);
+            // draw background (either use raster cache or set to window's background color)
+            canvas.clear(Color::TRANSPARENT);
             if let Some((image, src, dst)) = self.cache.validate(&page, matte, dpr, clip){
                 canvas.draw_image_rect(image, Some((src, SrcRectConstraint::Strict)), dst, &Paint::default());
+            }else{
+                canvas.clear(matte);
             }
 
             // draw newly added vector layers
@@ -192,18 +194,18 @@ impl VulkanRenderer {
 
 
 struct VulkanBackend{
-    queue: Arc<Queue>,
     framebuffers: Vec<Arc<Framebuffer>>,
     render_pass: Arc<RenderPass>,
     swapchain: Arc<Swapchain>,
     swapchain_is_valid: bool,
     last_render: Option<Box<dyn GpuFuture>>,
-    skia_ctx: gpu::DirectContext,
+    skia_ctx: gpu::DirectContext, // must be listed before parent queue
+    queue: Arc<Queue>,            // LAST - must drop after skia_ctx flushes GPU operations
 }
 
 impl Drop for VulkanBackend{
     fn drop(&mut self) {
-        self.skia_ctx.abandon();
+        self.skia_ctx.release_resources_and_abandon();
     }
 }
 
@@ -279,7 +281,7 @@ impl VulkanBackend{
             direct_context
         };
 
-        Self{queue, framebuffers, render_pass, swapchain, swapchain_is_valid, last_render, skia_ctx}
+        Self{framebuffers, render_pass, swapchain, swapchain_is_valid, last_render, skia_ctx, queue}
     }
 
     fn prepare_swapchain(&mut self, size: PhysicalSize<u32>) {

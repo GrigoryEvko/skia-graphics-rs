@@ -44,7 +44,7 @@ impl PageRecorder{
     PageCache::add(id);
 
     let mut rec = PictureRecorder::new();
-    rec.begin_recording(bounds, None);
+    rec.begin_recording(bounds, true);
     rec.recording_canvas().unwrap().save(); // start at depth 2
 
     PageRecorder{
@@ -102,7 +102,7 @@ impl PageRecorder{
   /// Get pixel data from a cropped region
   pub fn get_pixels(&mut self, crop:IRect, opts:ExportOptions, engine:RenderingEngine) -> Result<Vec<u8>, String>{
     // return an empty buffer if the requested rect is entirely outside the canvas
-    let dst_info = ImageInfo::new((crop.width(), crop.height()), opts.color_type.clone(), AlphaType::Unpremul, opts.color_space.clone());
+    let dst_info = ImageInfo::new((crop.width(), crop.height()), opts.color_type, AlphaType::Unpremul, opts.color_space.clone());
     let mut dst_buffer: Vec<u8> = vec![0; dst_info.compute_min_byte_size()];
     if !self.bounds.intersects(Rect::from_irect(crop)){
       return Ok(dst_buffer)
@@ -124,7 +124,7 @@ impl PageRecorder{
       if let Some(palimpsest) = self.current.finish_recording_as_picture(Some(&self.bounds)) {
         self.layers.push(palimpsest);
       }
-      self.current.begin_recording(self.bounds, None);
+      self.current.begin_recording(self.bounds, true);
       self.changed = false;
       self.restore();
     }
@@ -141,8 +141,8 @@ impl PageRecorder{
     // update the PageCache with the surface bitmap (if it's valid for this export)
     let page = self.get_page();
     if opts.is_raster(){
-      if let Some(image) = self.surface.snapshot_if_valid(&page, &opts, &engine){
-        PageCache::set(self.id, image, &opts, self.surface.depth);
+      if let Some(image) = self.surface.snapshot_if_valid(&page, opts, engine){
+        PageCache::set(self.id, image, opts, self.surface.depth);
       }
     }
     page
@@ -164,12 +164,25 @@ impl PageRecorder{
 
 impl Clone for PageRecorder {
   fn clone(&self) -> Self {
-    // Create a new PageRecorder with the same bounds and state
+    // Create a new PageRecorder with the same bounds
     let mut new_recorder = PageRecorder::new(self.bounds);
+
+    // Clone all committed drawing layers - this is the critical fix!
+    // Picture uses internal reference counting, so cloning is efficient.
+    // This preserves all drawing content that has been flushed to layers.
+    new_recorder.layers = self.layers.clone();
+
+    // Restore the same transformation matrix
     new_recorder.set_matrix(self.matrix);
+
+    // Restore the same clipping path
     new_recorder.set_clip(&self.clip);
-    // Note: We don't clone the layers or current recording as they represent
-    // drawing state that should start fresh for a cloned context
+
+    // Note: Any uncommitted drawing operations still in self.current cannot
+    // be cloned without mutation (Clone trait requires &self). In practice
+    // this is rarely an issue since operations that read canvas content
+    // (get_pixels, get_image, exports) call get_page() which flushes the
+    // current recording to layers first.
     new_recorder
   }
 }
@@ -224,8 +237,8 @@ impl RecordingSurface{
   /// Update the surface with new page content
   pub fn update(&mut self, page:&Page, opts:&ExportOptions, engine:&RenderingEngine){
     // check for anything that would invalidate the previous contents
-    let reconfigure = self.is_config_stale(&opts);
-    let recreate = self.is_surface_stale(&page, &opts, &engine);
+    let reconfigure = self.is_config_stale(opts);
+    let recreate = self.is_surface_stale(page, opts, engine);
 
     // start from scratch if invalidated
     if reconfigure || recreate{
@@ -240,13 +253,13 @@ impl RecordingSurface{
       if recreate{
         let page_size = page.scaled_dimensions(opts.density);
         let img_info = ImageInfo::new_n32_premul(page_size, opts.color_space.clone());
-        self.surface = engine.make_surface(&img_info, &opts).ok();
+        self.surface = engine.make_surface(&img_info, opts).ok();
       }
     }
 
     if let Some(surface) = self.surface.as_mut(){
       let canvas = surface.canvas();
-      let (cache_image, cache_depth) = PageCache::get(page.id, &opts, page.depth());
+      let (cache_image, cache_depth) = PageCache::get(page.id, opts, page.depth());
 
       if let Some(image) = cache_image{
         // use the cached bitmap as the background (if present)
@@ -271,8 +284,8 @@ impl RecordingSurface{
 
   /// Take a snapshot if the surface is valid for the given options
   pub fn snapshot_if_valid(&mut self, page:&Page, opts:&ExportOptions, engine:&RenderingEngine) -> Option<SkImage>{
-    match !(self.is_config_stale(&opts) || self.is_surface_stale(&page, &opts, &engine) || self.depth==0){
-      true => self.surface.as_mut().map(|surface| surface.image_snapshot()),
+    match !(self.is_config_stale(opts) || self.is_surface_stale(page, opts, engine) || self.depth==0){
+      true => self.surface.as_mut().map(skia_safe::Surface::image_snapshot),
       false => None,
     }
   }
@@ -328,7 +341,7 @@ impl Page{
   /// Combine all layers into a single picture
   pub fn get_picture(&self, matte:Option<Color>) -> Option<Picture> {
     let mut compositor = PictureRecorder::new();
-    compositor.begin_recording(self.bounds, None);
+    compositor.begin_recording(self.bounds, true);
     if let Some(output) = compositor.recording_canvas() {
       matte.map(|c| output.clear(c));
       for pict in self.layers.iter(){
@@ -397,8 +410,7 @@ impl Page{
         if self.depth() > cache_depth{
           if rayon::current_thread_index().is_some(){
             // move bitmap off GPU if we're in a background thread and need to share
-            image.make_non_texture_image(&mut surface.direct_context())
-              .map(|raster| PageCache::set(self.id, raster, &options, self.depth()) );
+            if let Some(raster) = image.make_non_texture_image(&mut surface.direct_context()) { PageCache::set(self.id, raster, &options, self.depth()) }
           }else{
             PageCache::set(self.id, image.clone(), &options, self.depth());
           }
@@ -539,7 +551,7 @@ impl PageSequence{
     if self.pages.is_empty() {
       // Return a default empty page instead of panicking
       static EMPTY_PAGE: std::sync::OnceLock<Page> = std::sync::OnceLock::new();
-      return EMPTY_PAGE.get_or_init(|| Page::default());
+      return EMPTY_PAGE.get_or_init(Page::default);
     }
     &self.pages[0]
   }
@@ -549,11 +561,16 @@ impl PageSequence{
     self.pages.len()
   }
 
+  /// Check if the sequence has no pages
+  pub fn is_empty(&self) -> bool{
+    self.pages.is_empty()
+  }
+
   /// Pre-render pages for faster export
   pub fn materialize(&mut self, engine:&RenderingEngine, options:&ExportOptions){
     if !options.is_raster(){ return }
     for page in self.pages.iter_mut(){
-      PageCache::materialize(page.id, &engine, &options);
+      PageCache::materialize(page.id, engine, options);
     }
   }
 
@@ -564,7 +581,7 @@ impl PageSequence{
     self.pages
       .iter()
       .try_fold(pdf_document(&mut pdf_bytes, quality, density), |doc, page| page.append_to(doc, matte))
-      .map(|doc| doc.close())?;
+      .map(skia_safe::Document::close)?;
     Ok(pdf_bytes)
   }
 
@@ -646,16 +663,16 @@ impl PageCache{
   }
 
   pub fn set(id:usize, image:SkImage, opts:&ExportOptions, depth:usize){
-    Self::shared().get_mut(&id).map(|mut cache|{
-      // save the bitmap if it's newer than the cached version, or is replacing an invaildated cache
+    if let Some(mut cache) = Self::shared().get_mut(&id) {
+      // save the bitmap if it's newer than the cached version, or is replacing an invalidated cache
       if !cache.is_valid(opts) || depth > cache.depth{
         *cache = Self{ image:Some(image), density:opts.density, matte:opts.matte, msaa:opts.msaa, depth}
       }
-    });
+    }
   }
 
   pub fn materialize(id:usize, engine:&RenderingEngine, options:&ExportOptions){
-    Self::shared().get_mut(&id).map(|mut cache|{
+    if let Some(mut cache) = Self::shared().get_mut(&id) {
       // nothing to be done if the image isn't currently in GPU memory
       // or if the options have changed (so the cache is invalid anyway)
       if let Some(ref img) = cache.image{
@@ -668,18 +685,18 @@ impl PageCache{
           img.make_non_texture_image(context)
         )
       );
-    });
+    }
   }
 
   #[cfg(not(any(feature="metal", feature="vulkan")))]
-  fn _blit<'a>( &self, _surface: &mut Surface, dst_info: &ImageInfo, src: IRect, pixels: &mut [u8], ) -> Option<bool>{
+  fn _blit( &self, _surface: &mut Surface, dst_info: &ImageInfo, src: IRect, pixels: &mut [u8], ) -> Option<bool>{
     self.image.as_ref().map(|image| image.read_pixels(
-      &dst_info, pixels, dst_info.min_row_bytes(), (src.x(), src.y()), CachingHint::Allow
+      dst_info, pixels, dst_info.min_row_bytes(), (src.x(), src.y()), CachingHint::Allow
     ))
   }
 
   #[cfg(any(feature="metal", feature="vulkan"))]
-  fn _blit<'a>( &self, surface: &mut Surface, dst_info: &ImageInfo, src: IRect, pixels: &mut [u8], ) -> Option<bool>{
+  fn _blit( &self, surface: &mut Surface, dst_info: &ImageInfo, src: IRect, pixels: &mut [u8], ) -> Option<bool>{
     let context = &mut surface.direct_context();
     self.image.as_ref().map(|image| image.read_pixels_with_context(
       context, &dst_info, pixels, dst_info.min_row_bytes(), (src.x(), src.y()), CachingHint::Allow

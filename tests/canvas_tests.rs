@@ -61,28 +61,43 @@ fn test_canvas_size_methods() {
 
 #[test]
 fn test_canvas_validation() {
-    // Test invalid dimensions
+    // Test invalid dimensions - negative and non-finite should be rejected
     assert!(Canvas::new(-100.0, 200.0).is_err());
     assert!(Canvas::new(100.0, -200.0).is_err());
-    // Zero dimensions are actually allowed (as per original JS tests)
-    assert!(Canvas::new(0.0, 200.0).is_ok());
-    assert!(Canvas::new(100.0, 0.0).is_ok());
     assert!(Canvas::new(f32::NAN, 200.0).is_err());
     assert!(Canvas::new(100.0, f32::INFINITY).is_err());
+
+    // Zero dimensions are ALLOWED at creation time (matches HTML Canvas spec)
+    // Export operations will fail with "must be non-zero" error
+    assert!(Canvas::new(0.0, 200.0).is_ok());
+    assert!(Canvas::new(100.0, 0.0).is_ok());
+    assert!(Canvas::new(0.0, 0.0).is_ok());
 }
 
-#[test] 
+#[test]
 fn test_canvas_size_validation() {
     let mut canvas = Canvas::default();
-    
-    // Test invalid width/height setting
+
+    // Test invalid width/height setting - negative and non-finite should be rejected
     assert!(canvas.set_width(-100.0).is_err());
     assert!(canvas.set_height(-100.0).is_err());
-    // Zero dimensions are actually allowed (as per original JS tests)
-    assert!(canvas.set_width(0.0).is_ok());
-    assert!(canvas.set_height(0.0).is_ok());
     assert!(canvas.set_width(f32::NAN).is_err());
     assert!(canvas.set_height(f32::INFINITY).is_err());
+
+    // Zero dimensions are ALLOWED at setting time (matches HTML Canvas spec)
+    // Export operations will fail with "must be non-zero" error
+    assert!(canvas.set_width(0.0).is_ok());
+    assert!(canvas.set_height(0.0).is_ok());
+}
+
+#[test]
+fn test_zero_dimension_export_rejected() {
+    // Zero dimensions are allowed but export should fail
+    let mut canvas = Canvas::new(0.0, 100.0).unwrap();
+    let result = canvas.to_png(vec![]);
+    assert!(result.is_err());
+    let error_msg = result.unwrap_err().to_string();
+    assert!(error_msg.contains("non-zero"), "Error should mention non-zero: {}", error_msg);
 }
 
 #[test]

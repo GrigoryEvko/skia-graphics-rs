@@ -4,7 +4,7 @@
 //! and assertions as the original JavaScript test suite.
 
 use skia_graphics_rs::{Canvas, Context2D, Path2D, DOMMatrix};
-use skia_safe::path::FillType;
+use skia_safe::PathFillType;
 use std::f32::consts::PI;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -506,8 +506,8 @@ mod can_combine_paths_using {
         let (mut canvas, a, b) = setup();
         let ctx = canvas.get_context_2d();
         ctx.set_fill_style("black".into());
-        
-        let c = a.complement(&b);
+
+        let c = a.complement(&b).expect("complement operation should succeed");
         ctx.fill_path(&c);
         assert_eq!(pixel(ctx, 60, 20), BLACK);  // top
         assert_eq!(pixel(ctx, 20, 60), CLEAR);  // left
@@ -521,8 +521,8 @@ mod can_combine_paths_using {
         let (mut canvas, a, b) = setup();
         let ctx = canvas.get_context_2d();
         ctx.set_fill_style("black".into());
-        
-        let c = a.difference(&b);
+
+        let c = a.difference(&b).expect("difference operation should succeed");
         ctx.fill_path(&c);
         assert_eq!(pixel(ctx, 60, 20), CLEAR);  // top
         assert_eq!(pixel(ctx, 20, 60), BLACK);  // left
@@ -536,8 +536,8 @@ mod can_combine_paths_using {
         let (mut canvas, a, b) = setup();
         let ctx = canvas.get_context_2d();
         ctx.set_fill_style("black".into());
-        
-        let c = a.intersect(&b);
+
+        let c = a.intersect(&b).expect("intersect operation should succeed");
         ctx.fill_path(&c);
         assert_eq!(pixel(ctx, 60, 20), CLEAR);  // top
         assert_eq!(pixel(ctx, 20, 60), CLEAR);  // left
@@ -551,8 +551,8 @@ mod can_combine_paths_using {
         let (mut canvas, a, b) = setup();
         let ctx = canvas.get_context_2d();
         ctx.set_fill_style("black".into());
-        
-        let c = a.union(&b);
+
+        let c = a.union(&b).expect("union operation should succeed");
         ctx.fill_path(&c);
         assert_eq!(pixel(ctx, 60, 20), BLACK);  // top
         assert_eq!(pixel(ctx, 20, 60), BLACK);  // left
@@ -566,16 +566,16 @@ mod can_combine_paths_using {
         let (mut canvas, a, b) = setup();
         let ctx = canvas.get_context_2d();
         ctx.set_fill_style("black".into());
-        
-        let c = a.xor(&b);
-        ctx.fill_path_with_rule(&c, FillType::EvenOdd);
+
+        let c = a.xor(&b).expect("xor operation should succeed");
+        ctx.fill_path_with_rule(&c, PathFillType::EvenOdd);
         assert_eq!(pixel(ctx, 60, 20), BLACK);  // top
         assert_eq!(pixel(ctx, 20, 60), BLACK);  // left
         assert_eq!(pixel(ctx, 60, 60), CLEAR);  // center
         assert_eq!(pixel(ctx, 100, 60), BLACK); // right
         assert_eq!(pixel(ctx, 60, 100), BLACK); // bottom
-        
-        ctx.fill_path_with_rule(&c, FillType::Winding);
+
+        ctx.fill_path_with_rule(&c, PathFillType::Winding);
         assert_eq!(pixel(ctx, 60, 60), BLACK);  // center
     }
 
@@ -584,16 +584,16 @@ mod can_combine_paths_using {
         let (mut canvas, a, b) = setup();
         let ctx = canvas.get_context_2d();
         ctx.set_fill_style("black".into());
-        
-        let c = a.xor(&b);
-        ctx.fill_path_with_rule(&c.simplify(FillType::EvenOdd), FillType::EvenOdd);
+
+        let c = a.xor(&b).expect("xor operation should succeed");
+        ctx.fill_path_with_rule(&c.simplify(PathFillType::EvenOdd), PathFillType::EvenOdd);
         assert_eq!(pixel(ctx, 60, 20), BLACK);  // top
         assert_eq!(pixel(ctx, 20, 60), BLACK);  // left
         assert_eq!(pixel(ctx, 60, 60), CLEAR);  // center
         assert_eq!(pixel(ctx, 100, 60), BLACK); // right
         assert_eq!(pixel(ctx, 60, 100), BLACK); // bottom
         
-        ctx.fill_path(&c.simplify(FillType::Winding));
+        ctx.fill_path(&c.simplify(PathFillType::Winding));
         assert_eq!(pixel(ctx, 60, 60), BLACK);  // center
     }
 
@@ -610,10 +610,10 @@ mod can_combine_paths_using {
         ctx.fill_path(&d.offset(50.0, 40.0));
         assert_eq!(pixel(ctx, 65, 55), BLACK);
         
-        ctx.fill_path_with_rule(&d.offset(100.0, 40.0), FillType::EvenOdd);
+        ctx.fill_path_with_rule(&d.offset(100.0, 40.0), PathFillType::EvenOdd);
         assert_eq!(pixel(ctx, 115, 55), CLEAR);
         
-        ctx.fill_path_with_rule(&d.simplify(FillType::Winding).offset(150.0, 40.0), FillType::EvenOdd);
+        ctx.fill_path_with_rule(&d.simplify(PathFillType::Winding).offset(150.0, 40.0), PathFillType::EvenOdd);
         assert_eq!(pixel(ctx, 165, 55), BLACK);
         
         ctx.fill_path(&d.unwind().offset(200.0, 40.0));
@@ -637,36 +637,36 @@ mod can_combine_paths_using {
         
         ctx.set_line_width(4.0);
         
-        ctx.stroke_path(&start.interpolate(&finish, 0.0));
+        ctx.stroke_path(&start.interpolate(&finish, 0.0).expect("interpolation should succeed for matching paths"));
         assert_eq!(pixel(ctx, 100, 102), BLACK);
         assert_eq!(pixel(ctx, 100, 200), BLACK);
         scrub(ctx);
-        
-        ctx.stroke_path(&start.interpolate(&finish, 0.25));
+
+        ctx.stroke_path(&start.interpolate(&finish, 0.25).expect("interpolation should succeed for matching paths"));
         assert_eq!(pixel(ctx, 151, 101), BLACK);
         assert_eq!(pixel(ctx, 151, 200), CLEAR);
         assert_eq!(pixel(ctx, 171, 200), BLACK);
         scrub(ctx);
-        
-        ctx.stroke_path(&start.interpolate(&finish, 0.5));
+
+        ctx.stroke_path(&start.interpolate(&finish, 0.5).expect("interpolation should succeed for matching paths"));
         assert_eq!(pixel(ctx, 201, 101), BLACK);
         assert_eq!(pixel(ctx, 201, 200), CLEAR);
         assert_eq!(pixel(ctx, 243, 200), BLACK);
         scrub(ctx);
-        
-        ctx.stroke_path(&start.interpolate(&finish, 0.75));
+
+        ctx.stroke_path(&start.interpolate(&finish, 0.75).expect("interpolation should succeed for matching paths"));
         assert_eq!(pixel(ctx, 251, 101), BLACK);
         assert_eq!(pixel(ctx, 251, 200), CLEAR);
         assert_eq!(pixel(ctx, 322, 200), BLACK);
         scrub(ctx);
-        
-        ctx.stroke_path(&start.interpolate(&finish, 1.0));
+
+        ctx.stroke_path(&start.interpolate(&finish, 1.0).expect("interpolation should succeed for matching paths"));
         assert_eq!(pixel(ctx, 301, 101), BLACK);
         assert_eq!(pixel(ctx, 301, 200), CLEAR);
         assert_eq!(pixel(ctx, 395, 200), BLACK);
         scrub(ctx);
-        
-        ctx.stroke_path(&start.interpolate(&finish, 1.25));
+
+        ctx.stroke_path(&start.interpolate(&finish, 1.25).expect("interpolation should succeed for matching paths"));
         assert_eq!(pixel(ctx, 351, 101), BLACK);
         assert_eq!(pixel(ctx, 351, 200), CLEAR);
         assert_eq!(pixel(ctx, 470, 200), BLACK);

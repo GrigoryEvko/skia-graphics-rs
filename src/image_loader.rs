@@ -4,20 +4,21 @@
 //! with event-based notifications for load/error states.
 
 use crate::image::Image;
-use crate::event::{EventEmitter, EventData, EventCallback};
+use crate::event::{EventEmitter, EventData, ListenerId};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "async")]
 use std::path::Path;
 
 /// Async image loader with event support
 pub struct ImageLoader {
     /// The underlying image
     image: Arc<Mutex<Image>>,
-    /// Event emitter for load/error events  
+    /// Event emitter for load/error events
     events: EventEmitter,
-    /// Optional onload callback
-    onload: Option<EventCallback>,
-    /// Optional onerror callback
-    onerror: Option<EventCallback>,
+    /// ID of the currently registered onload listener (if any)
+    onload_id: Option<ListenerId>,
+    /// ID of the currently registered onerror listener (if any)
+    onerror_id: Option<ListenerId>,
 }
 
 impl Default for ImageLoader {
@@ -32,8 +33,8 @@ impl ImageLoader {
         Self {
             image: Arc::new(Mutex::new(Image::new())),
             events: EventEmitter::new(),
-            onload: None,
-            onerror: None,
+            onload_id: None,
+            onerror_id: None,
         }
     }
     
@@ -43,46 +44,66 @@ impl ImageLoader {
     }
     
     /// Set the onload callback
-    pub fn set_onload<F>(&mut self, callback: F) 
+    ///
+    /// Replaces any previously set onload callback without affecting
+    /// other listeners registered via the events emitter
+    pub fn set_onload<F>(&mut self, callback: F)
     where
         F: Fn(EventData) + Send + Sync + 'static
     {
-        // Remove old callback if any
-        if self.onload.is_some() {
-            self.events.off("load");
+        // Remove old callback if any (only removes this specific listener)
+        if let Some(id) = self.onload_id.take() {
+            self.events.off("load", id);
         }
-        
+
         let cb = Arc::new(callback);
-        self.onload = Some(cb.clone());
-        self.events.on("load", cb);
+        self.onload_id = Some(self.events.on("load", cb));
     }
-    
+
     /// Set the onerror callback
+    ///
+    /// Replaces any previously set onerror callback without affecting
+    /// other listeners registered via the events emitter
     pub fn set_onerror<F>(&mut self, callback: F)
     where
         F: Fn(EventData) + Send + Sync + 'static
     {
-        // Remove old callback if any
-        if self.onerror.is_some() {
-            self.events.off("error");
+        // Remove old callback if any (only removes this specific listener)
+        if let Some(id) = self.onerror_id.take() {
+            self.events.off("error", id);
         }
-        
+
         let cb = Arc::new(callback);
-        self.onerror = Some(cb.clone());
-        self.events.on("error", cb);
+        self.onerror_id = Some(self.events.on("error", cb));
     }
     
     /// Load an image from raw bytes
+    ///
+    /// This method decodes the image data and emits either a "load" or "error" event.
+    /// The mutex is released before emitting events to prevent deadlocks if callbacks
+    /// attempt to access the image.
     pub fn load_from_bytes(&self, data: &[u8]) -> Result<(), String> {
-        let mut img = self.image.lock().unwrap();
-        
-        if img.set_data(data, None) {
-            self.events.emit("load", EventData::Load(img.src().to_string()));
-            Ok(())
-        } else {
-            let error = "Failed to decode image data".to_string();
-            self.events.emit("error", EventData::Error(error.clone()));
-            Err(error)
+        // Acquire lock, perform operation, and capture result before releasing lock
+        let result = {
+            let mut img = self.image.lock().unwrap();
+            if img.set_data(data, None) {
+                Ok(img.src().to_string())
+            } else {
+                Err("Failed to decode image data".to_string())
+            }
+        }; // Lock released here before any event emission
+
+        // Emit events after lock is released to prevent deadlock
+        // if callbacks try to access the image
+        match result {
+            Ok(src) => {
+                self.events.emit("load", EventData::Load(src));
+                Ok(())
+            }
+            Err(error) => {
+                self.events.emit("error", EventData::Error(error.clone()));
+                Err(error)
+            }
         }
     }
     
@@ -122,16 +143,10 @@ impl ImageLoader {
                     error
                 })?
         } else {
-            // URL-decoded data
+            // URL-decoded data - collect raw bytes without UTF-8 assumption
+            // Binary data (e.g., raw image bytes) may not be valid UTF-8
             percent_encoding::percent_decode_str(data_part)
-                .decode_utf8()
-                .map_err(|e| {
-                    let error = format!("Failed to decode URL data: {}", e);
-                    self.events.emit("error", EventData::Error(error.clone()));
-                    error
-                })?
-                .as_bytes()
-                .to_vec()
+                .collect::<Vec<u8>>()
         };
         
         self.load_from_bytes(&data)

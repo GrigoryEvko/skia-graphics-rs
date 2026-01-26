@@ -1,7 +1,7 @@
 //! Test to verify all Canvas API methods are available and work
 
 use skia_graphics_rs::{Context2D, Image};
-use skia_safe::{Color, paint::{Cap, Join}, path::FillType};
+use skia_safe::{Color, paint::{Cap, Join}, PathFillType};
 
 #[test]
 fn test_line_styling_api() {
@@ -93,7 +93,7 @@ fn test_hit_testing() {
     assert!(!ctx.is_point_in_path(200.0, 200.0)); // Outside
     
     // Test point in path with fill rule
-    assert!(ctx.is_point_in_path_with_rule(50.0, 50.0, FillType::Winding));
+    assert!(ctx.is_point_in_path_with_rule(50.0, 50.0, PathFillType::Winding));
     
     // Test point in stroke (would need stroke width set)
     ctx.set_line_width(10.0);
@@ -157,8 +157,8 @@ fn test_all_canvas_api_methods_exist() {
     ctx.clip();
     
     // Text
-    ctx.fill_text("Hello", 50.0, 50.0);
-    ctx.stroke_text("World", 100.0, 100.0);
+    ctx.fill_text("Hello", 50.0, 50.0, None);
+    ctx.stroke_text("World", 100.0, 100.0, None);
     let _metrics = ctx.measure_text("Test", None);
     
     // Line styles

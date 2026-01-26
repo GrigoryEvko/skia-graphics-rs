@@ -8,7 +8,7 @@ use skia_graphics_rs::context::Dye;
 use skia_safe::BlendMode;
 use skia_safe::paint::{Cap, Join};
 use skia_safe::textlayout::TextAlign;
-use skia_safe::path::FillType;
+use skia_safe::PathFillType;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -661,7 +661,7 @@ mod supports {
         
         // Test evenodd clipping
         ctx.save();
-        ctx.clip_with_rule(FillType::EvenOdd);
+        ctx.clip_with_rule(PathFillType::EvenOdd);
         ctx.set_fill_style("black".into());
         ctx.fill_rect(0.0, 0.0, 2.0, 2.0);
         ctx.restore();
@@ -747,7 +747,7 @@ mod supports {
         ctx.rect(1.0, 0.0, 1.0, 2.0);
         
         // Test evenodd fill
-        ctx.fill_with_rule(FillType::EvenOdd);
+        ctx.fill_with_rule(PathFillType::EvenOdd);
         
         assert_eq!(pixel(ctx, 0, 0), BLACK);
         assert_eq!(pixel(ctx, 1, 0), WHITE);
@@ -773,19 +773,19 @@ mod supports {
         let (_canvas, ctx) = setup();
         
         ctx.set_font_string("20px serif");
-        ctx.fill_text("Hi", 10.0, 10.0);
+        ctx.fill_text("Hi", 10.0, 10.0, None);
         
         ctx.set_text_align(TextAlign::Right);
-        ctx.fill_text("Hi", 10.0, 30.0);
+        ctx.fill_text("Hi", 10.0, 30.0, None);
         
         ctx.set_text_align(TextAlign::Center);
-        ctx.fill_text("Hi", 10.0, 50.0);
+        ctx.fill_text("Hi", 10.0, 50.0, None);
         
         ctx.set_text_baseline(skia_graphics_rs::typography::Baseline::Middle);
-        ctx.fill_text("Hi", 10.0, 70.0);
+        ctx.fill_text("Hi", 10.0, 70.0, None);
         
         ctx.set_text_baseline(skia_graphics_rs::typography::Baseline::Bottom);
-        ctx.fill_text("Hi", 10.0, 90.0);
+        ctx.fill_text("Hi", 10.0, 90.0, None);
         
         // Verify text was rendered (exact pixels depend on font rendering)
     }
@@ -948,7 +948,7 @@ mod method_tests {
         
         // Draw text with letter spacing
         ctx.set_font_string("20px serif");
-        ctx.fill_text("Spaced", 10.0, 50.0);
+        ctx.fill_text("Spaced", 10.0, 50.0, None);
         
         // Verify text was rendered with spacing
     }

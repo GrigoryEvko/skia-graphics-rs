@@ -4,10 +4,10 @@
 //! that together form a complete path. It supports all standard path operations including
 //! lines, curves, arcs, and boolean path operations.
 
-use std::f32::{EPSILON, consts::PI};
-use skia_safe::{Path, Point, PathDirection::{CW, CCW}, Rect, RRect, Matrix, PathOp, StrokeRec};
+use std::f32::consts::PI;
+use skia_safe::{Path, Point, PathDirection, Rect, RRect, Matrix, PathOp, StrokeRec, PathFillType};
 use skia_safe::{PathEffect, trim_path_effect};
-use skia_safe::path::{self, AddPathMode, Verb, FillType};
+use skia_safe::path::{self, AddPathMode, Verb};
 
 use crate::utils::*;
 use crate::error::Result;
@@ -89,12 +89,13 @@ impl Path2D {
       .pre_rotate(to_degrees(rotation), None)
       .pre_translate((-x, -y));
 
-    if let Some(inverted) = rotated.invert() {
-        self.path.transform(&inverted);
-    } else {
-        // If matrix can't be inverted, skip the transformation
-        // This shouldn't happen with the matrices we create, but handle it gracefully
-    }
+    // Rotation matrices are always invertible (det=1), but handle the edge case gracefully
+    // by skipping the entire ellipse if inversion fails to avoid partial transformations
+    let inverted = match rotated.invert() {
+        Some(inv) => inv,
+        None => return,
+    };
+    self.path.transform(&inverted);
     {
       // Based off of Chrome's implementation in
       // https://cs.chromium.org/chromium/src/third_party/blink/renderer/platform/graphics/path.cc
@@ -107,10 +108,10 @@ impl Path2D {
       let start_deg = (to_degrees(start_angle) * 10000.0).round() / 10000.0;
 
       // draw 360° ellipses in two 180° segments; trying to draw the full ellipse at once draws nothing.
-      if sweep_deg >= 360.0 - EPSILON  {
+      if sweep_deg >= 360.0 - f32::EPSILON  {
         self.path.arc_to(oval, start_deg, 180.0, false);
         self.path.arc_to(oval, start_deg + 180.0, 180.0, false);
-      }else if sweep_deg <= -360.0 + EPSILON {
+      }else if sweep_deg <= -360.0 + f32::EPSILON {
         self.path.arc_to(oval, start_deg, -180.0, false);
         self.path.arc_to(oval, start_deg - 180.0, -180.0, false);
       }else{
@@ -197,7 +198,7 @@ impl Path2D {
     /// Create a path for a rectangle at position (x, y) with given width and height
     pub fn rect(&mut self, x: f32, y: f32, width: f32, height: f32) {
         let rect = Rect::from_xywh(x, y, width, height);
-        let direction = if width.signum() == height.signum() { CW } else { CCW };
+        let direction = if width.signum() == height.signum() { PathDirection::CW } else { PathDirection::CCW };
         self.path.add_rect(rect, Some((direction, 0)));
     }
 
@@ -235,7 +236,7 @@ impl Path2D {
         }).collect();
         
         let rrect = RRect::new_rect_radii(rect, &[corner_radii[0], corner_radii[1], corner_radii[2], corner_radii[3]]);
-        let direction = if width.signum() == height.signum() { CW } else { CCW };
+        let direction = if width.signum() == height.signum() { PathDirection::CW } else { PathDirection::CCW };
         self.path.add_rrect(rrect, Some((direction, 0)));
     }
 
@@ -248,48 +249,76 @@ impl Path2D {
     }
 
     /// Create the union of this path with another
-    pub fn union(&self, other: &Path2D) -> Path2D {
-        self.op(other, PathOp::Union).unwrap_or_else(|_| {
-            let mut combined = self.path.clone();
-            combined.add_path(&other.path, (0.0, 0.0), None);
-            Path2D { path: combined }
-        })
+    ///
+    /// Returns the combined area of both paths. The operation may fail if paths
+    /// have degenerate geometry (e.g., zero-area paths, self-intersecting contours).
+    ///
+    /// # Errors
+    /// Returns an error if the Skia path operation fails.
+    pub fn union(&self, other: &Path2D) -> Result<Path2D> {
+        self.op(other, PathOp::Union)
     }
 
     /// Create the intersection of this path with another
-    pub fn intersect(&self, other: &Path2D) -> Path2D {
-        self.op(other, PathOp::Intersect).unwrap_or_else(|_| Path2D::new())
+    ///
+    /// Returns the overlapping area of both paths. The operation may fail if paths
+    /// have degenerate geometry or no actual intersection exists.
+    ///
+    /// # Errors
+    /// Returns an error if the Skia path operation fails.
+    pub fn intersect(&self, other: &Path2D) -> Result<Path2D> {
+        self.op(other, PathOp::Intersect)
     }
 
     /// Create the difference of this path with another
-    pub fn difference(&self, other: &Path2D) -> Path2D {
-        self.op(other, PathOp::Difference).unwrap_or_else(|_| Path2D { path: self.path.clone() })
+    ///
+    /// Returns this path with the other path's area removed. The operation may fail
+    /// if paths have degenerate geometry.
+    ///
+    /// # Errors
+    /// Returns an error if the Skia path operation fails.
+    pub fn difference(&self, other: &Path2D) -> Result<Path2D> {
+        self.op(other, PathOp::Difference)
     }
 
     /// Create the XOR of this path with another
-    pub fn xor(&self, other: &Path2D) -> Path2D {
-        self.op(other, PathOp::XOR).unwrap_or_else(|_| Path2D { path: self.path.clone() })
+    ///
+    /// Returns the non-overlapping areas of both paths. The operation may fail
+    /// if paths have degenerate geometry.
+    ///
+    /// # Errors
+    /// Returns an error if the Skia path operation fails.
+    pub fn xor(&self, other: &Path2D) -> Result<Path2D> {
+        self.op(other, PathOp::XOR)
     }
 
     /// Create the complement of this path relative to another (reverse difference)
-    pub fn complement(&self, other: &Path2D) -> Path2D {
-        other.op(self, PathOp::Difference).unwrap_or_else(|_| Path2D { path: self.path.clone() })
+    ///
+    /// Returns the other path with this path's area removed. Equivalent to
+    /// `other.difference(self)`. The operation may fail if paths have degenerate geometry.
+    ///
+    /// # Errors
+    /// Returns an error if the Skia path operation fails.
+    pub fn complement(&self, other: &Path2D) -> Result<Path2D> {
+        other.op(self, PathOp::Difference)
     }
 
     /// Interpolate between this path and another path
-    /// 
+    ///
     /// The weight parameter controls the interpolation (0.0 = this path, 1.0 = other path).
-    /// Both paths must have the same number of points and control points.
-    pub fn interpolate(&self, other: &Path2D, weight: f32) -> Path2D {
+    /// Both paths must have the same verb structure (identical sequence of path commands).
+    ///
+    /// # Errors
+    /// Returns an error if paths are incompatible for interpolation (different structure).
+    pub fn interpolate(&self, other: &Path2D, weight: f32) -> Result<Path2D> {
         // Reverse path order since 0..1 = this..other is a more intuitive mapping
-        match other.path.interpolate(&self.path, weight) {
-            Some(path) => Path2D { path },
-            None => Path2D { path: self.path.clone() },
-        }
+        other.path.interpolate(&self.path, weight)
+            .map(|path| Path2D { path })
+            .ok_or_else(|| "Path interpolation failed: paths must have identical verb structure".into())
     }
 
     /// Return a path with only non-overlapping contours that describe the same area
-    pub fn simplify(&self, fill_rule: FillType) -> Path2D {
+    pub fn simplify(&self, fill_rule: PathFillType) -> Path2D {
         let mut path = self.path.clone();
         path.set_fill_type(fill_rule);
         
@@ -304,7 +333,7 @@ impl Path2D {
     /// Return a path that can be drawn with nonzero fill but looks like the original with evenodd
     pub fn unwind(&self) -> Path2D {
         let mut path = self.path.clone();
-        path.set_fill_type(FillType::EvenOdd);
+        path.set_fill_type(PathFillType::EvenOdd);
         
         Path2D {
             path: match path.as_winding() {
@@ -335,7 +364,7 @@ impl Path2D {
 
         if let Some(rounder) = PathEffect::corner_path(radius) {
             if let Some((path, _)) = rounder.filter_path(&self.path, &stroke_rec, bounds) {
-                return Path2D { path };
+                return Path2D { path: path.into() };
             }
         }
 
@@ -343,17 +372,17 @@ impl Path2D {
     }
 
     /// Clip a proportional segment out of the middle of the path
-    /// 
+    ///
     /// If `invert` is true, clips the edges instead of the middle.
     /// The `begin` and `end` parameters are normalized (0.0 to 1.0).
     pub fn trim(&self, begin: f32, end: f32, invert: bool) -> Path2D {
         let bounds = self.path.bounds();
         let stroke_rec = StrokeRec::new_hairline();
         let mode = if invert { trim_path_effect::Mode::Inverted } else { trim_path_effect::Mode::Normal };
-        
+
         if let Some(trimmer) = PathEffect::trim(begin, end, mode) {
             if let Some((path, _)) = trimmer.filter_path(&self.path, &stroke_rec, bounds) {
-                return Path2D { path };
+                return Path2D { path: path.into() };
             }
         }
 
@@ -361,7 +390,7 @@ impl Path2D {
     }
 
     /// Discretize the path at a fixed segment length then randomly offset the points
-    /// 
+    ///
     /// This creates a hand-drawn effect by adding controlled randomness to the path.
     pub fn jitter(&self, segment_length: f32, variance: f32, seed: Option<u32>) -> Path2D {
         let bounds = self.path.bounds();
@@ -369,7 +398,7 @@ impl Path2D {
 
         if let Some(jitterer) = PathEffect::discrete(segment_length, variance, seed) {
             if let Some((path, _)) = jitterer.filter_path(&self.path, &stroke_rec, bounds) {
-                return Path2D { path };
+                return Path2D { path: path.into() };
             }
         }
 
@@ -603,12 +632,12 @@ impl Path2D {
     }
     
     /// Get the fill type of the path
-    pub fn fill_type(&self) -> FillType {
+    pub fn fill_type(&self) -> PathFillType {
         self.path.fill_type()
     }
-    
+
     /// Set the fill type of the path (returns self for chaining)
-    pub fn set_fill_type(&mut self, fill_type: FillType) -> &mut Self {
+    pub fn set_fill_type(&mut self, fill_type: PathFillType) -> &mut Self {
         self.path.set_fill_type(fill_type);
         self
     }

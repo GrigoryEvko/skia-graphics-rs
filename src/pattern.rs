@@ -3,7 +3,7 @@
 //! This module provides pattern functionality that allows images, image data, and canvas
 //! content to be used as repeating fill and stroke styles in drawing operations.
 
-use skia_safe::{Shader, TileMode, Size, Matrix, FilterMode};
+use skia_safe::{Shader, TileMode, Size, Matrix, FilterMode, Rect};
 
 use crate::image::{Content, Image, ImageData};
 use crate::context::Context2D;
@@ -18,10 +18,21 @@ struct Stamp {
     matrix: Matrix,
 }
 
-/// A canvas pattern that can be used as a fill or stroke style
-/// 
+/// A canvas pattern that can be used as a fill or stroke style.
+///
 /// CanvasPattern represents a repeating pattern based on image content that can be
 /// applied to drawing operations. It supports different repetition modes and transformations.
+///
+/// # Memory Model
+///
+/// Unlike the JavaScript API (which uses `Rc<RefCell<Stamp>>` for shared mutable access),
+/// this Rust implementation uses direct ownership of the pattern data. This provides:
+/// - Better memory locality and cache performance
+/// - Simpler reasoning about ownership and lifetimes
+/// - Elimination of runtime borrow checking overhead
+///
+/// If you need to use the same pattern in multiple places, clone it explicitly.
+/// The `Clone` implementation performs a deep copy of the pattern data.
 #[derive(Debug, Clone)]
 pub struct CanvasPattern {
     stamp: Stamp,
@@ -58,10 +69,10 @@ impl CanvasPattern {
 
     /// Create a pattern from a canvas context
     pub fn from_canvas(context: &mut Context2D, repeat: (TileMode, TileMode)) -> Self {
-        let content = context.get_picture()
-            .map(|picture| Content::Vector(picture))
-            .unwrap_or_default();
         let dims = context.bounds.size();
+        let content = context.get_picture()
+            .map(|picture| Content::Vector(picture, dims))
+            .unwrap_or_default();
         let matrix = Matrix::new_identity();
 
         let stamp = Stamp { content, dims, repeat, matrix };
@@ -76,8 +87,14 @@ impl CanvasPattern {
                     shader.with_local_matrix(&self.stamp.matrix)
                 )
             },
-            Content::Vector(pict) => {
-                let shader = pict.to_shader(self.stamp.repeat, FilterMode::Linear, None, None);
+            Content::Vector(pict, _) => {
+                let tile_rect = Rect::from_size(self.stamp.dims);
+                let shader = pict.to_shader(
+                    self.stamp.repeat,
+                    FilterMode::Linear,
+                    None,
+                    Some(&tile_rect)
+                );
                 Some(shader.with_local_matrix(&self.stamp.matrix))
             },
             _ => None
@@ -105,16 +122,25 @@ impl CanvasPattern {
     }
 
     /// Set the transformation matrix for the pattern using affine transformation parameters
-    /// 
+    ///
     /// Parameters follow the Canvas API convention:
-    /// - a: horizontal scaling
-    /// - b: horizontal skewing  
-    /// - c: vertical skewing
-    /// - d: vertical scaling
-    /// - e: horizontal translation
-    /// - f: vertical translation
+    /// - a: scaleX (horizontal scaling)
+    /// - b: skewY (vertical skewing)
+    /// - c: skewX (horizontal skewing)
+    /// - d: scaleY (vertical scaling)
+    /// - e: transX (horizontal translation)
+    /// - f: transY (vertical translation)
+    ///
+    /// Canvas API matrix layout:
+    /// ```text
+    /// [a c e]   [scaleX  skewX  transX]
+    /// [b d f] = [skewY   scaleY transY]
+    /// [0 0 1]   [0       0      1     ]
+    /// ```
+    ///
+    /// Skia from_affine expects: [scaleX, skewX, transX, skewY, scaleY, transY]
     pub fn set_transform_affine(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) {
-        self.stamp.matrix = Matrix::from_affine(&[a, b, c, d, e, f]);
+        self.stamp.matrix = Matrix::from_affine(&[a, c, e, b, d, f]);
     }
 
     /// Get the pattern type and dimensions as a string

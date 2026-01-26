@@ -501,7 +501,7 @@ mod font_library_tests {
                 let ctx = canvas.get_context_2d();
                 
                 ctx.set_font_string("256px Monoton");
-                ctx.fill_text("G", 128.0, 256.0);
+                ctx.fill_text("G", 128.0, 256.0, None);
                 
                 // look for one of the gaps between the inline strokes of the G
                 let bmp = ctx.get_image_data(300.0, 172.0, 1.0, 1.0).unwrap();

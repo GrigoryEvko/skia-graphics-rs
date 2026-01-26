@@ -7,7 +7,7 @@
 mod test_utils;
 use skia_graphics_rs::{Context2D, Point, Color, BlendMode, Path2D};
 use skia_safe::PaintStyle;
-use skia_safe::path::FillType;
+use skia_safe::PathFillType;
 
 #[test]
 fn test_context2d_creation() {
@@ -61,13 +61,13 @@ fn test_context2d_drawing_methods() {
     ctx.stroke_rect(120.0, 10.0, 100.0, 50.0);
     
     // Test text drawing
-    ctx.fill_text("Hello", 10.0, 100.0);
-    ctx.stroke_text("World", 10.0, 120.0);
+    ctx.fill_text("Hello", 10.0, 100.0, None);
+    ctx.stroke_text("World", 10.0, 120.0, None);
     
     // Test method chaining
     ctx.fill_rect(10.0, 150.0, 50.0, 30.0)
        .stroke_rect(70.0, 150.0, 50.0, 30.0)
-       .fill_text("Test", 10.0, 200.0);
+       .fill_text("Test", 10.0, 200.0, None);
 }
 
 #[test]
@@ -240,8 +240,8 @@ mod context2d_path_tests {
         path.rect(50.0, 50.0, 100.0, 100.0);
         
         // Test clipping operations
-        ctx.clip_path(Some(path.path.clone()), FillType::Winding);
-        ctx.clip_path(Some(path.path.clone()), FillType::EvenOdd);
+        ctx.clip_path(Some(path.path.clone()), PathFillType::Winding);
+        ctx.clip_path(Some(path.path.clone()), PathFillType::EvenOdd);
         
         // Test hit testing
         let hit_result = ctx.hit_test_path(&mut path.path.clone(), Point::new(75.0, 75.0), None, PaintStyle::Fill);
@@ -314,12 +314,12 @@ mod context2d_text_tests {
         let mut ctx = Context2D::new(400.0, 300.0);
         
         // Test text drawing methods exist and don't panic
-        ctx.fill_text("Hello", 10.0, 50.0);
-        ctx.stroke_text("World", 10.0, 100.0);
+        ctx.fill_text("Hello", 10.0, 50.0, None);
+        ctx.stroke_text("World", 10.0, 100.0, None);
         
         // Test with chaining
-        ctx.fill_text("Chain", 10.0, 150.0)
-           .stroke_text("Test", 10.0, 200.0);
+        ctx.fill_text("Chain", 10.0, 150.0, None)
+           .stroke_text("Test", 10.0, 200.0, None);
     }
     
     #[test]
@@ -327,9 +327,9 @@ mod context2d_text_tests {
         let mut ctx = Context2D::new(400.0, 300.0);
         
         // Test with NaN coordinates (should not panic)
-        ctx.fill_text("test", f32::NAN, 50.0);
-        ctx.fill_text("test", 50.0, f32::NAN);
-        ctx.stroke_text("test", f32::NAN, f32::NAN);
+        ctx.fill_text("test", f32::NAN, 50.0, None);
+        ctx.fill_text("test", 50.0, f32::NAN, None);
+        ctx.stroke_text("test", f32::NAN, f32::NAN, None);
     }
 }
 
@@ -349,14 +349,158 @@ mod context2d_bounds_tests {
     #[test]
     fn test_resize() {
         let mut ctx = Context2D::new(400.0, 300.0);
-        
+
         // Test resize operations
         ctx.reset_size((800.0, 600.0));
         assert_eq!(ctx.bounds.width(), 800.0);
         assert_eq!(ctx.bounds.height(), 600.0);
-        
+
         ctx.resize((1024.0, 768.0));
         assert_eq!(ctx.bounds.width(), 1024.0);
         assert_eq!(ctx.bounds.height(), 768.0);
+    }
+}
+
+#[cfg(test)]
+mod context2d_projection_tests {
+    use super::*;
+
+    #[test]
+    fn test_create_projection_with_8_point_quad() {
+        let ctx = Context2D::new(512.0, 512.0);
+
+        // Create a trapezoid projection for vanishing point effect
+        // Matches the example from the original skia-canvas docs
+        let dst_quad = [
+            512.0 * 0.33, 256.0,       // upper left
+            512.0 * 0.66, 256.0,       // upper right
+            512.0, 512.0 * 0.9,        // bottom right
+            0.0, 512.0 * 0.9,          // bottom left
+        ];
+
+        let result = ctx.create_projection(&dst_quad, None);
+        assert!(result.is_ok(), "create_projection should succeed with valid 8-point quad");
+
+        let matrix = result.unwrap();
+        // The matrix should not be identity since we're creating a perspective transform
+        assert!(!matrix.is_identity(), "Projection matrix should not be identity");
+    }
+
+    #[test]
+    fn test_create_projection_with_4_point_rect() {
+        let ctx = Context2D::new(400.0, 300.0);
+
+        // Using 4 values: left, top, right, bottom
+        let dst_points = [50.0, 50.0, 350.0, 250.0];
+
+        let result = ctx.create_projection(&dst_points, None);
+        assert!(result.is_ok(), "create_projection should succeed with 4-point rect");
+    }
+
+    #[test]
+    fn test_create_projection_with_2_point_size() {
+        let ctx = Context2D::new(400.0, 300.0);
+
+        // Using 2 values: width, height (implicit 0,0 origin)
+        let dst_points = [200.0, 150.0];
+
+        let result = ctx.create_projection(&dst_points, None);
+        assert!(result.is_ok(), "create_projection should succeed with 2-point size");
+    }
+
+    #[test]
+    fn test_create_projection_with_custom_basis() {
+        let ctx = Context2D::new(512.0, 512.0);
+
+        // Destination quad
+        let dst_quad = [
+            100.0, 100.0,   // upper left
+            400.0, 100.0,   // upper right
+            400.0, 400.0,   // bottom right
+            100.0, 400.0,   // bottom left
+        ];
+
+        // Custom source basis (smaller than canvas)
+        let src_basis = [0.0, 0.0, 256.0, 256.0]; // 4-point rect format
+
+        let result = ctx.create_projection(&dst_quad, Some(&src_basis));
+        assert!(result.is_ok(), "create_projection should succeed with custom basis");
+    }
+
+    #[test]
+    fn test_create_projection_uses_canvas_bounds_as_default_basis() {
+        let ctx = Context2D::new(400.0, 300.0);
+
+        // Simple scale/translate - map canvas to same size at different position
+        let dst_quad = [
+            50.0, 50.0,     // upper left
+            450.0, 50.0,    // upper right
+            450.0, 350.0,   // bottom right
+            50.0, 350.0,    // bottom left
+        ];
+
+        // Without explicit basis, should use canvas bounds
+        let result = ctx.create_projection(&dst_quad, None);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_create_projection_error_on_invalid_point_count() {
+        let ctx = Context2D::new(400.0, 300.0);
+
+        // 3 values is invalid
+        let invalid_points = [100.0, 100.0, 200.0];
+        let result = ctx.create_projection(&invalid_points, None);
+        assert!(result.is_err(), "Should fail with 3 coordinate values");
+
+        // 5 values is invalid
+        let invalid_points = [100.0, 100.0, 200.0, 200.0, 300.0];
+        let result = ctx.create_projection(&invalid_points, None);
+        assert!(result.is_err(), "Should fail with 5 coordinate values");
+    }
+
+    #[test]
+    fn test_create_projection_can_be_applied_to_context() {
+        let mut ctx = Context2D::new(512.0, 512.0);
+
+        // Create a simple scaling projection
+        let dst_quad = [
+            0.0, 0.0,
+            256.0, 0.0,
+            256.0, 256.0,
+            0.0, 256.0,
+        ];
+
+        let matrix = ctx.create_projection(&dst_quad, None).unwrap();
+
+        // Apply the projection to the context
+        ctx.set_transform_matrix(&matrix);
+
+        // The transform should now be the projection matrix
+        let current = ctx.get_transform();
+        // Just verify it doesn't panic and produces a valid matrix
+        assert!(!current.is_identity() || dst_quad == [0.0, 0.0, 512.0, 0.0, 512.0, 512.0, 0.0, 512.0]);
+    }
+
+    #[test]
+    fn test_create_projection_perspective_transform() {
+        let ctx = Context2D::new(400.0, 400.0);
+
+        // Create a true perspective projection (trapezoid)
+        // This should result in a non-affine transformation matrix
+        let dst_quad = [
+            100.0, 50.0,    // upper left - narrow top
+            300.0, 50.0,    // upper right
+            400.0, 350.0,   // bottom right - wider bottom
+            0.0, 350.0,     // bottom left
+        ];
+
+        let result = ctx.create_projection(&dst_quad, None);
+        assert!(result.is_ok(), "Perspective projection should succeed");
+
+        // The resulting matrix exists
+        let matrix = result.unwrap();
+        // A true perspective transform should exist
+        assert!(matrix.a() != 0.0 || matrix.d() != 0.0, "Matrix should have some transformation");
     }
 }
