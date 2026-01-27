@@ -71,7 +71,7 @@ mod can_be_initialized_with {
         
         let mut clone = Path2D::new();
         for (verb, pts, weight) in p.edges() {
-            match verb.as_str() {
+            match verb {
                 "moveTo" => {
                     if pts.len() >= 1 {
                         clone.move_to(pts[0].x, pts[0].y);

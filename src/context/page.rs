@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path as FilePath;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +16,7 @@ use little_exif::{metadata::Metadata, exif_tag::ExifTag, filetype::FileExtension
 use crc::{Crc, CRC_32_ISO_HDLC};
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC);
 
+use crate::buffer_pool::acquire_buffer;
 use crate::gpu::RenderingEngine;
 
 static CACHE: OnceLock<Arc<DashMap<usize, PageCache>>> = OnceLock::new();
@@ -38,6 +40,7 @@ pub struct PageRecorder{
 
 impl PageRecorder{
   /// Create a new page recorder with the given bounds
+  #[inline]
   pub fn new(bounds:Rect) -> Self {
     static COUNTER:AtomicUsize = AtomicUsize::new(1);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -54,6 +57,7 @@ impl PageRecorder{
   }
 
   /// Append a drawing command to the current page
+  #[inline]
   pub fn append<F>(&mut self, f:F)
     where F:FnOnce(&SkCanvas)
   {
@@ -64,16 +68,19 @@ impl PageRecorder{
   }
 
   /// Set new bounds and reset the page content
+  #[inline]
   pub fn set_bounds(&mut self, bounds:Rect){
     *self = PageRecorder::new(bounds);
   }
 
   /// Update bounds without clearing content
+  #[inline(always)]
   pub fn update_bounds(&mut self, bounds:Rect){
     self.bounds = bounds; // non-destructively update the size
   }
 
   /// Set the transformation matrix
+  #[inline]
   pub fn set_matrix(&mut self, matrix:Matrix){
     self.matrix = matrix;
     if let Some(canvas) = self.current.recording_canvas() {
@@ -82,12 +89,14 @@ impl PageRecorder{
   }
 
   /// Set the clipping path
+  #[inline]
   pub fn set_clip(&mut self, clip:&Option<Path>){
     self.clip = clip.clone();
     self.restore();
   }
 
   /// Restore the graphics state to the base level
+  #[inline]
   pub fn restore(&mut self){
     if let Some(canvas) = self.current.recording_canvas() {
       canvas.restore_to_count(1);
@@ -100,10 +109,13 @@ impl PageRecorder{
   }
 
   /// Get pixel data from a cropped region
+  #[inline]
   pub fn get_pixels(&mut self, crop:IRect, opts:ExportOptions, engine:RenderingEngine) -> Result<Vec<u8>, String>{
     // return an empty buffer if the requested rect is entirely outside the canvas
     let dst_info = ImageInfo::new((crop.width(), crop.height()), opts.color_type, AlphaType::Unpremul, opts.color_space.clone());
-    let mut dst_buffer: Vec<u8> = vec![0; dst_info.compute_min_byte_size()];
+    // Use pooled buffer to reduce allocation overhead on repeated calls.
+    // Callers can use release_buffer() when done for maximum benefit.
+    let mut dst_buffer = acquire_buffer(dst_info.compute_min_byte_size());
     if !self.bounds.intersects(Rect::from_irect(crop)){
       return Ok(dst_buffer)
     }
@@ -118,6 +130,7 @@ impl PageRecorder{
   }
 
   /// Get the current page
+  #[inline]
   pub fn get_page(&mut self) -> Page{
     if self.changed {
       // stop and restart the recorder while adding its content as a new layer
@@ -137,6 +150,7 @@ impl PageRecorder{
   }
 
   /// Get the current page configured for export
+  #[inline]
   pub fn get_page_for_export(&mut self, opts:&ExportOptions, engine:&RenderingEngine) -> Page{
     // update the PageCache with the surface bitmap (if it's valid for this export)
     let page = self.get_page();
@@ -149,6 +163,7 @@ impl PageRecorder{
   }
 
   /// Get the rendered content as a Skia image
+  #[inline]
   pub fn get_image(&mut self) -> Option<SkImage>{
     let size = self.bounds.size().to_floor();
     self
@@ -210,6 +225,7 @@ pub struct RecordingSurface{
 }
 
 impl Default for RecordingSurface{
+  #[inline]
   fn default() -> Self {
       Self{surface:None, depth:0, matte:None, msaa:None, gpu:None, color_space:ColorSpace::new_srgb(), density:0.0}
   }
@@ -217,6 +233,7 @@ impl Default for RecordingSurface{
 
 impl RecordingSurface{
 
+  #[inline]
   fn is_surface_stale(&mut self, page:&Page, opts:&ExportOptions, engine:&RenderingEngine) -> bool{
     let gpu_toggled = self.gpu != Some(matches!(engine, RenderingEngine::GPU));
     let page_size = page.scaled_dimensions(opts.density);
@@ -227,6 +244,7 @@ impl RecordingSurface{
     gpu_toggled || resized
   }
 
+  #[inline(always)]
   fn is_config_stale(&self, opts:&ExportOptions) -> bool{
     self.density != opts.density ||
     self.matte != opts.matte ||
@@ -235,6 +253,7 @@ impl RecordingSurface{
   }
 
   /// Update the surface with new page content
+  #[inline]
   pub fn update(&mut self, page:&Page, opts:&ExportOptions, engine:&RenderingEngine){
     // check for anything that would invalidate the previous contents
     let reconfigure = self.is_config_stale(opts);
@@ -283,6 +302,7 @@ impl RecordingSurface{
   }
 
   /// Take a snapshot if the surface is valid for the given options
+  #[inline]
   pub fn snapshot_if_valid(&mut self, page:&Page, opts:&ExportOptions, engine:&RenderingEngine) -> Option<SkImage>{
     match !(self.is_config_stale(opts) || self.is_surface_stale(page, opts, engine) || self.depth==0){
       true => self.surface.as_mut().map(skia_safe::Surface::image_snapshot),
@@ -291,6 +311,7 @@ impl RecordingSurface{
   }
 
   /// Copy pixels from the surface to a buffer
+  #[inline]
   pub fn copy_pixels(&mut self, dst_info: &ImageInfo, src: IRect, pixels: &mut [u8]) -> bool{
     self.surface.as_mut().map(|surface|{
       surface.read_pixels(dst_info, pixels, dst_info.min_row_bytes(), (src.x(), src.y()))
@@ -315,6 +336,7 @@ pub struct Page{
 }
 
 impl PartialEq for Page {
+  #[inline]
   fn eq(&self, other: &Self) -> bool {
     self.id == other.id &&
     self.depth() == other.depth()
@@ -322,6 +344,7 @@ impl PartialEq for Page {
 }
 
 impl Default for Page {
+  #[inline]
   fn default() -> Self {
     Self{ id:0, bounds: skia_safe::Rect::new_empty(), layers:vec![] }
   }
@@ -329,16 +352,19 @@ impl Default for Page {
 
 impl Page{
   /// Get the number of layers in this page
+  #[inline(always)]
   pub fn depth(&self) -> usize{
     self.layers.len()
   }
 
   /// Get dimensions scaled by the given density
+  #[inline(always)]
   pub fn scaled_dimensions(&self, density:f32) -> ISize{
     Size::new(self.bounds.width() * density, self.bounds.height() * density).to_floor()
   }
 
   /// Combine all layers into a single picture
+  #[inline]
   pub fn get_picture(&self, matte:Option<Color>) -> Option<Picture> {
     let mut compositor = PictureRecorder::new();
     compositor.begin_recording(self.bounds, true);
@@ -364,7 +390,7 @@ impl Page{
     let img_quality = ((quality*100.0) as u32).clamp(0, 100);
     let img_scale = Matrix::scale((density, density)).into();
 
-    match format.as_str(){
+    match &**format{
       "pdf" => {
         let mut pdf_bytes = Vec::new();
         let mut document = pdf_document(&mut pdf_bytes, quality, density).begin_page(size, None);
@@ -417,10 +443,12 @@ impl Page{
         }
 
         // handle image encoding
-        match format.as_str(){
+        match &**format{
           "raw" => {
             let dst_info = ImageInfo::new(img_dims, color_type, AlphaType::Unpremul, Some(ColorSpace::new_srgb()));
-            let mut buffer: Vec<u8> = vec![0; dst_info.compute_min_byte_size()];
+            // Use pooled buffer to reduce allocation overhead.
+            // Callers can use release_buffer() when done for maximum benefit.
+            let mut buffer = acquire_buffer(dst_info.compute_min_byte_size());
             match surface.read_pixels(&dst_info, &mut buffer, dst_info.min_row_bytes(), (0,0)){
               true => Some(buffer),
               false => return Err(format!("Could not encode as {} ({:?})", format, color_type))
@@ -506,6 +534,7 @@ impl Page{
   }
 
   /// Write the page to a file
+  #[inline]
   pub fn write(&self, filename: &str, options:ExportOptions, engine:RenderingEngine) -> Result<(), String> {
     let path = FilePath::new(&filename);
     let data = self.encoded_as(options, engine)?;
@@ -514,6 +543,7 @@ impl Page{
     )
   }
 
+  #[inline]
   fn append_to<'a>(&self, doc:Document<'a>, matte:Option<Color>) -> Result<Document<'a>, String>{
     if !self.bounds.is_empty(){
       let mut doc = doc.begin_page(self.bounds.size(), None);
@@ -542,11 +572,13 @@ pub struct PageSequence{
 
 impl PageSequence{
   /// Create a new page sequence
+  #[inline]
   pub fn from(pages:Vec<Page>, engine:RenderingEngine) -> Self{
     PageSequence { pages, engine }
   }
 
   /// Get the first page in the sequence
+  #[inline]
   pub fn first(&self) -> &Page {
     if self.pages.is_empty() {
       // Return a default empty page instead of panicking
@@ -557,16 +589,19 @@ impl PageSequence{
   }
 
   /// Get the number of pages in the sequence
+  #[inline(always)]
   pub fn len(&self) -> usize{
     self.pages.len()
   }
 
   /// Check if the sequence has no pages
+  #[inline(always)]
   pub fn is_empty(&self) -> bool{
     self.pages.is_empty()
   }
 
   /// Pre-render pages for faster export
+  #[inline]
   pub fn materialize(&mut self, engine:&RenderingEngine, options:&ExportOptions){
     if !options.is_raster(){ return }
     for page in self.pages.iter_mut(){
@@ -586,6 +621,7 @@ impl PageSequence{
   }
 
   /// Write the first page as an image file
+  #[inline]
   pub fn write_image(&self, pattern:&str, options:ExportOptions) -> Result<(), String>{
     self.first().write(pattern, options, self.engine)
   }
@@ -634,24 +670,29 @@ struct PageCache{
 }
 
 impl Default for PageCache{
+  #[inline]
   fn default() -> Self {
     Self{image:None, depth:0, density:1.0, matte:None, msaa:None}
   }
 }
 
 impl PageCache{
+  #[inline]
   pub fn shared<'a>() -> &'a Arc<DashMap<usize, PageCache>>{
     CACHE.get_or_init(|| Arc::new(DashMap::new()))
   }
 
+  #[inline]
   pub fn add(id:usize){
     Self::shared().insert(id, PageCache::default());
   }
 
+  #[inline]
   pub fn drop(id:usize){
     Self::shared().remove(&id).unwrap();
   }
 
+  #[inline]
   pub fn get(id:usize, opts:&ExportOptions, depth:usize) -> (Option<SkImage>, usize){
     Self::shared().get(&id).map(|cache|{
       match cache.is_valid(opts) && depth >= cache.depth{
@@ -662,6 +703,7 @@ impl PageCache{
     .unwrap_or((None, 0))
   }
 
+  #[inline]
   pub fn set(id:usize, image:SkImage, opts:&ExportOptions, depth:usize){
     if let Some(mut cache) = Self::shared().get_mut(&id) {
       // save the bitmap if it's newer than the cached version, or is replacing an invalidated cache
@@ -671,6 +713,7 @@ impl PageCache{
     }
   }
 
+  #[inline]
   pub fn materialize(id:usize, engine:&RenderingEngine, options:&ExportOptions){
     if let Some(mut cache) = Self::shared().get_mut(&id) {
       // nothing to be done if the image isn't currently in GPU memory
@@ -689,6 +732,7 @@ impl PageCache{
   }
 
   #[cfg(not(any(feature="metal", feature="vulkan")))]
+  #[inline]
   fn _blit( &self, _surface: &mut Surface, dst_info: &ImageInfo, src: IRect, pixels: &mut [u8], ) -> Option<bool>{
     self.image.as_ref().map(|image| image.read_pixels(
       dst_info, pixels, dst_info.min_row_bytes(), (src.x(), src.y()), CachingHint::Allow
@@ -696,6 +740,7 @@ impl PageCache{
   }
 
   #[cfg(any(feature="metal", feature="vulkan"))]
+  #[inline]
   fn _blit( &self, surface: &mut Surface, dst_info: &ImageInfo, src: IRect, pixels: &mut [u8], ) -> Option<bool>{
     let context = &mut surface.direct_context();
     self.image.as_ref().map(|image| image.read_pixels_with_context(
@@ -703,6 +748,7 @@ impl PageCache{
     ))
   }
 
+  #[inline(always)]
   pub fn is_valid(&self, opts:&ExportOptions) -> bool{
     self.density == opts.density &&
     self.matte == opts.matte &&
@@ -731,7 +777,8 @@ fn pdf_document(buffer:&mut impl std::io::Write, quality:f32, density:f32) -> Do
 /// Options for exporting graphics content
 pub struct ExportOptions{
   /// Output format (png, jpeg, pdf, svg, webp)
-  pub format: String,
+  /// Uses Cow to avoid heap allocation for static format strings
+  pub format: Cow<'static, str>,
   /// Image quality (0.0 to 1.0)
   pub quality: f32,
   /// Pixel density / scale factor
@@ -755,9 +802,10 @@ pub struct ExportOptions{
 }
 
 impl Default for ExportOptions{
+  #[inline]
   fn default() -> Self {
     Self{
-      format:"raw".to_string(), quality:0.92, density:1.0, matte:None,
+      format: Cow::Borrowed("raw"), quality:0.92, density:1.0, matte:None,
       jpeg_downsample:false, text_contrast:0.0, text_gamma:1.4, msaa:None,
       color_type:ColorType::RGBA8888, color_space:ColorSpace::new_srgb(), outline:true,
     }
@@ -766,6 +814,7 @@ impl Default for ExportOptions{
 
 impl ExportOptions{
   /// Get surface properties for font rendering
+  #[inline]
   pub fn surface_props(&self) -> SurfaceProps{
     SurfaceProps::new_with_text_properties(
       SurfacePropsFlags::default(),
@@ -776,6 +825,7 @@ impl ExportOptions{
   }
 
   /// Get SVG export flags
+  #[inline(always)]
   pub fn svg_flags(&self) -> Option<skia_safe::svg::canvas::Flags>{
     match self.outline{
       true => Some(Flags::CONVERT_TEXT_TO_PATHS),
@@ -784,6 +834,7 @@ impl ExportOptions{
   }
 
   /// Get the best MSAA setting from available options
+  #[inline]
   pub fn msaa_from(&self, valid_msaa:&Vec<usize>) -> Result<usize, String>{
     let samples = self.msaa.unwrap_or_else(||
       if valid_msaa.contains(&4){ 4 } // 4x is a good default if available
@@ -796,6 +847,7 @@ impl ExportOptions{
   }
 
   /// Check if this format produces raster output
+  #[inline(always)]
   pub fn is_raster(&self) -> bool{
     self.format!="pdf" && self.format!="svg"
   }

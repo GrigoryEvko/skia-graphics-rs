@@ -1,5 +1,6 @@
 //! Canvas implementation for 2D graphics operations.
 
+use std::borrow::Cow;
 use std::path::Path;
 use skia_safe::SurfaceProps;
 use serde_json::json;
@@ -198,11 +199,15 @@ impl Canvas {
         // Validate dimensions before export - zero dimensions are not allowed for export
         validation::validate_dimensions_for_export(self.width, self.height)?;
 
+        // Note: Context2D -> Page conversion must be sequential because Context2D
+        // contains RefCell<PageRecorder> with a Skia Surface (GPU memory not thread-safe).
+        // Parallel processing is applied downstream in PageSequence::write_sequence.
+        let engine = self.engine();
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
-            .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
+            .map(|ctx| ctx.get_page_for_export(&options, &engine))
             .collect();
-        let mut pages = PageSequence::from(page_vec, self.engine());
-        pages.materialize(&self.engine(), &options);
+        let mut pages = PageSequence::from(page_vec, engine);
+        pages.materialize(&engine, &options);
 
         let result = if options.format == "pdf" && pages.len() > 1 {
             pages.as_pdf(options)
@@ -220,9 +225,11 @@ impl Canvas {
         // Validate dimensions before export - zero dimensions are not allowed for export
         validation::validate_dimensions_for_export(self.width, self.height)?;
 
+        // Get engine once to avoid repeated mutable borrows in the loop
+        let engine = self.engine();
+
         if pages.is_empty() {
             // If no pages provided, create one from the canvas itself
-            let engine = self.engine();
             let ctx = crate::context::Context2D::new(self.width, self.height);
             let page = ctx.get_page_for_export(&options, &engine);
             let pages = PageSequence::from(vec![page], engine);
@@ -230,10 +237,13 @@ impl Canvas {
                 .map_err(|e| SkiaGraphicsError::export_error(e.to_string()));
         }
 
+        // Note: Context2D -> Page conversion must be sequential because Context2D
+        // contains RefCell<PageRecorder> with a Skia Surface (GPU memory not thread-safe).
+        // Parallel processing is applied downstream in PageSequence::write_sequence.
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
-            .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
+            .map(|ctx| ctx.get_page_for_export(&options, &engine))
             .collect();
-        let pages = PageSequence::from(page_vec, self.engine());
+        let pages = PageSequence::from(page_vec, engine);
 
         let result = if options.format == "pdf" && pages.len() > 1 {
             pages.as_pdf(options)
@@ -252,11 +262,15 @@ impl Canvas {
         // Validate dimensions before export - zero dimensions are not allowed for export
         validation::validate_dimensions_for_export(self.width, self.height)?;
 
+        // Note: Context2D -> Page conversion must be sequential because Context2D
+        // contains RefCell<PageRecorder> with a Skia Surface (GPU memory not thread-safe).
+        // Parallel processing is applied downstream in PageSequence::write_sequence.
+        let engine = self.engine();
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
-            .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
+            .map(|ctx| ctx.get_page_for_export(&options, &engine))
             .collect();
-        let mut pages = PageSequence::from(page_vec, self.engine());
-        pages.materialize(&self.engine(), &options);
+        let mut pages = PageSequence::from(page_vec, engine);
+        pages.materialize(&engine, &options);
 
         let file_path = file_path.as_ref().to_string_lossy();
 
@@ -283,10 +297,14 @@ impl Canvas {
             pages
         };
 
+        // Note: Context2D -> Page conversion must be sequential because Context2D
+        // contains RefCell<PageRecorder> with a Skia Surface (GPU memory not thread-safe).
+        // Parallel processing is applied downstream in PageSequence::write_sequence.
+        let engine = self.engine();
         let page_vec: Vec<crate::context::page::Page> = pages_to_export.iter()
-            .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
+            .map(|ctx| ctx.get_page_for_export(&options, &engine))
             .collect();
-        let pages = PageSequence::from(page_vec, self.engine());
+        let pages = PageSequence::from(page_vec, engine);
         let file_path = file_path.as_ref().to_string_lossy();
 
         let result = if options.format == "pdf" {
@@ -311,10 +329,15 @@ impl Canvas {
         // Validate dimensions before export - zero dimensions are not allowed for export
         validation::validate_dimensions_for_export(self.width, self.height)?;
 
+        // Note: Context2D -> Page conversion must be sequential because Context2D
+        // contains RefCell<PageRecorder> with a Skia Surface (GPU memory not thread-safe).
+        // Parallel processing is applied downstream in PageSequence::write_sequence
+        // which uses rayon's par_iter() on the thread-safe Page objects.
+        let engine = self.engine();
         let page_vec: Vec<crate::context::page::Page> = pages.iter()
-            .map(|ctx| ctx.get_page_for_export(&options, &self.engine()))
+            .map(|ctx| ctx.get_page_for_export(&options, &engine))
             .collect();
-        let pages = PageSequence::from(page_vec, self.engine());
+        let pages = PageSequence::from(page_vec, engine);
         let name_pattern = name_pattern.as_ref().to_string_lossy();
         let padding = padding.unwrap_or(-1.0);
 
@@ -386,70 +409,70 @@ impl Canvas {
     /// Export canvas as PNG buffer
     pub fn to_png(&mut self, pages: Vec<crate::context::Context2D>) -> Result<Vec<u8>> {
         let mut options = self.export_options();
-        options.format = "png".to_string();
+        options.format = Cow::Borrowed("png");
         self.to_buffer_sync(pages, options)
     }
-    
+
     /// Export canvas as JPEG buffer
     pub fn to_jpeg(&mut self, pages: Vec<crate::context::Context2D>) -> Result<Vec<u8>> {
         let mut options = self.export_options();
-        options.format = "jpeg".to_string();
+        options.format = Cow::Borrowed("jpeg");
         self.to_buffer_sync(pages, options)
     }
-    
+
     /// Export canvas as WebP buffer
     pub fn to_webp(&mut self, pages: Vec<crate::context::Context2D>) -> Result<Vec<u8>> {
         let mut options = self.export_options();
-        options.format = "webp".to_string();
+        options.format = Cow::Borrowed("webp");
         self.to_buffer_sync(pages, options)
     }
-    
+
     /// Export canvas as PDF buffer
     pub fn to_pdf(&mut self, pages: Vec<crate::context::Context2D>) -> Result<Vec<u8>> {
         let mut options = self.export_options();
-        options.format = "pdf".to_string();
+        options.format = Cow::Borrowed("pdf");
         self.to_buffer_sync(pages, options)
     }
-    
+
     /// Export canvas as SVG buffer
     pub fn to_svg(&mut self, pages: Vec<crate::context::Context2D>) -> Result<Vec<u8>> {
         let mut options = self.export_options();
-        options.format = "svg".to_string();
+        options.format = Cow::Borrowed("svg");
         self.to_buffer_sync(pages, options)
     }
     
     /// Save canvas as PNG file
     pub fn save_as_png<P: AsRef<Path>>(&mut self, pages: Vec<crate::context::Context2D>, path: P) -> Result<()> {
         let mut options = self.export_options();
-        options.format = "png".to_string();
+        options.format = Cow::Borrowed("png");
         self.save_sync(pages, path, options)
     }
-    
+
     /// Save canvas as JPEG file
     pub fn save_as_jpeg<P: AsRef<Path>>(&mut self, pages: Vec<crate::context::Context2D>, path: P) -> Result<()> {
         let mut options = self.export_options();
-        options.format = "jpeg".to_string();
+        options.format = Cow::Borrowed("jpeg");
         self.save_sync(pages, path, options)
     }
-    
+
     /// Save canvas as WebP file
     pub fn save_as_webp<P: AsRef<Path>>(&mut self, pages: Vec<crate::context::Context2D>, path: P) -> Result<()> {
         let mut options = self.export_options();
-        options.format = "webp".to_string();
+        options.format = Cow::Borrowed("webp");
         self.save_sync(pages, path, options)
     }
-    
+
     /// Save canvas as PDF file
     pub fn save_as_pdf<P: AsRef<Path>>(&mut self, pages: Vec<crate::context::Context2D>, path: P) -> Result<()> {
         let mut options = self.export_options();
-        options.format = "pdf".to_string();
+        options.format = Cow::Borrowed("pdf");
         self.save_sync(pages, path, options)
     }
-    
+
     /// Save canvas as SVG file
     pub fn save_as_svg<P: AsRef<Path>>(&mut self, pages: Vec<crate::context::Context2D>, path: P) -> Result<()> {
         let mut options = self.export_options();
-        options.format = "svg".to_string();
+        options.format = Cow::Borrowed("svg");
         self.save_sync(pages, path, options)
     }
     
@@ -468,7 +491,7 @@ impl Canvas {
         };
 
         let mut opts = options;
-        opts.format = format.to_string();
+        opts.format = Cow::Owned(format.to_owned());
 
         let buffer = self.to_buffer(pages, opts).await?;
         let mime = match format {
@@ -481,7 +504,7 @@ impl Canvas {
 
         Ok(format!("data:{};base64,{}", mime, STANDARD.encode(&buffer)))
     }
-    
+
     /// Convert canvas to data URL synchronously
     pub fn to_data_url_sync(&mut self, format: &str, options: ExportOptions) -> Result<String> {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -496,7 +519,7 @@ impl Canvas {
         };
 
         let mut opts = options;
-        opts.format = format.to_string();
+        opts.format = Cow::Owned(format.to_owned());
 
         let buffer = self.to_buffer_sync(pages, opts)?;
         let mime = match format {

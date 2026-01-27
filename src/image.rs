@@ -4,6 +4,7 @@
 //! in various formats including bitmap images (PNG, JPEG, etc.) and vector graphics (SVG).
 //! It also provides ImageData for handling raw pixel data.
 
+use crate::buffer_pool::acquire_buffer;
 use crate::context::Context2D;
 use crate::font_library::FontLibrary;
 use crate::utils::*;
@@ -36,6 +37,7 @@ impl Default for Image {
 
 impl Image {
     /// Create a new empty image in loading state
+    #[inline]
     pub fn new() -> Self {
         Image {
             content: Content::Loading,
@@ -45,31 +47,37 @@ impl Image {
     }
 
     /// Get the source path/identifier for this image
+    #[inline]
     pub fn src(&self) -> &str {
         &self.src
     }
 
     /// Set the source path/identifier for this image
+    #[inline]
     pub fn set_src(&mut self, src: String) {
         self.src = src;
     }
 
     /// Get the width of the image content
+    #[inline]
     pub fn width(&self) -> f32 {
         self.content.size().width
     }
 
     /// Get the height of the image content
+    #[inline]
     pub fn height(&self) -> f32 {
         self.content.size().height
     }
 
     /// Check if the image is completely loaded
+    #[inline]
     pub fn complete(&self) -> bool {
         self.content.is_complete()
     }
 
     /// Check if the image can be drawn
+    #[inline]
     pub fn drawable(&self) -> bool {
         self.content.is_drawable()
     }
@@ -156,6 +164,7 @@ impl Image {
     ///
     /// Returns raw pixel data in the specified color format and color space.
     /// Only works for bitmap images (not vector/SVG images).
+    #[inline]
     pub fn pixels(&self, color_type: ColorType, color_space: ColorSpace) -> Option<Vec<u8>> {
         match &self.content {
             Content::Bitmap(image) => {
@@ -170,7 +179,9 @@ impl Image {
                 let pixel_count = (info.width() as usize).checked_mul(info.height() as usize)?;
                 let buffer_size = pixel_count.checked_mul(info.bytes_per_pixel())?;
 
-                let mut pixels = vec![0u8; buffer_size];
+                // Use pooled buffer to avoid allocation overhead on repeated calls.
+                // Callers can use release_buffer() when done for maximum benefit.
+                let mut pixels = acquire_buffer(buffer_size);
 
                 match image.read_pixels(
                     &info,
@@ -229,6 +240,7 @@ impl Content {
     }
 
     /// Get the size of the image content
+    #[inline]
     pub fn size(&self) -> Size {
         match self {
             Content::Bitmap(img) => img.dimensions().into(),
@@ -238,11 +250,13 @@ impl Content {
     }
 
     /// Check if the content is fully loaded (not in Loading state)
+    #[inline]
     pub fn is_complete(&self) -> bool {
         !matches!(self, Content::Loading)
     }
 
     /// Check if the content can be drawn (not Loading or Broken)
+    #[inline]
     pub fn is_drawable(&self) -> bool {
         matches!(self, Content::Bitmap(_) | Content::Vector(_, _))
     }
@@ -300,6 +314,7 @@ pub struct ImageData {
 
 impl ImageData {
     /// Create new ImageData from raw components
+    #[inline]
     pub fn new(
         buffer: Data,
         width: f32,
@@ -317,6 +332,7 @@ impl ImageData {
     }
 
     /// Create new ImageData with string-based color type and space (for compatibility)
+    #[inline]
     pub fn from_strings(
         buffer: Data,
         width: f32,
@@ -357,7 +373,10 @@ impl ImageData {
             .checked_mul(bytes_per_pixel)
             .ok_or("Image buffer size overflow")?;
 
-        let buffer = Data::new_copy(&vec![0u8; buffer_size]);
+        // Use pooled buffer to avoid allocation overhead, then release back to pool
+        let temp_buffer = acquire_buffer(buffer_size);
+        let buffer = Data::new_copy(&temp_buffer);
+        crate::buffer_pool::release_buffer(temp_buffer);
 
         Ok(Self {
             buffer,
@@ -430,6 +449,7 @@ impl ImageData {
     }
 
     /// Create ImageData from another ImageData (copy constructor)
+    #[inline]
     pub fn from_image_data(other: &ImageData) -> Self {
         Self {
             buffer: other.buffer.clone(),
@@ -457,6 +477,7 @@ impl ImageData {
     }
 
     /// Get the ImageInfo describing this image data
+    #[inline]
     pub fn image_info(&self) -> ImageInfo {
         ImageInfo::new(
             (self.width as i32, self.height as i32),
@@ -467,11 +488,13 @@ impl ImageData {
     }
 
     /// Get the color type
+    #[inline]
     pub fn color_type(&self) -> ColorType {
         self.color_type
     }
 
     /// Get the color space
+    #[inline]
     pub fn color_space(&self) -> &ColorSpace {
         &self.color_space
     }
@@ -480,6 +503,7 @@ impl ImageData {
     ///
     /// Returns the underlying pixel buffer data for direct access to RGBA values.
     /// Each pixel is represented as 4 consecutive bytes (R, G, B, A).
+    #[inline]
     pub fn data(&self) -> &[u8] {
         self.buffer.as_bytes()
     }
@@ -488,6 +512,7 @@ impl ImageData {
     ///
     /// Replaces the entire buffer with new pixel data. The slice must be the correct size
     /// for the image dimensions and color type.
+    #[inline]
     pub fn set_data(&mut self, data: &[u8]) {
         self.buffer = Data::new_copy(data);
     }
@@ -495,17 +520,20 @@ impl ImageData {
     /// Create a mutable copy of the pixel data
     ///
     /// Returns a Vec<u8> that can be modified. Use set_data() to apply changes back.
+    #[inline]
     pub fn data_copy(&self) -> Vec<u8> {
         self.buffer.as_bytes().to_vec()
     }
 
     /// Get the number of bytes per pixel for this color type
+    #[inline]
     pub fn bytes_per_pixel(&self) -> Result<usize, String> {
         pixel_size(self.color_type)
     }
 }
 
 /// Calculate the number of bytes per pixel for a given color type
+#[inline]
 fn pixel_size(color_type: ColorType) -> Result<usize, String> {
     use ColorType::*;
     let bpp = match color_type {

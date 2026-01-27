@@ -3,10 +3,9 @@ name = "skia-graphics-rs"
 version = "0.1.0"
 edition = "2021"
 description = "High-performance 2D graphics library built on Skia with GPU acceleration"
-authors = ["Grigory Evko"]
+authors = ["Extracted from skia-canvas by Christian Swinehart <drafting@samizdat.co>"]
 license = "MIT"
-repository = "https://github.com/GrigoryEvko/skia-graphics-rs"
-homepage = "https://github.com/GrigoryEvko/skia-graphics-rs"
+repository = "https://github.com/your-org/skia-graphics-rs"
 readme = "README.md"
 keywords = ["graphics", "canvas", "2d", "skia", "gpu"]
 categories = ["graphics", "multimedia::images", "rendering"]
@@ -15,7 +14,15 @@ categories = ["graphics", "multimedia::images", "rendering"]
 crate-type = ["lib"]
 
 [profile.release]
+opt-level = 3
 lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.bench]
+inherits = "release"
+debug = true
 
 [features]
 default = ["async"]
@@ -28,6 +35,7 @@ window = ["dep:winit", "dep:spin_sleep"]
 
 [dependencies]
 # Core dependencies
+smallvec = "1.11"
 thiserror = "1.0"
 skia-safe = { version = "0.88.0", features = ["textlayout", "webp", "svg"] }
 rayon = "^1.5"
@@ -81,6 +89,62 @@ criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.8"
 
 [[bench]]
-name = "canvas_benchmarks"
+name = "path_construction_bench"
+harness = false
+
+[[bench]]
+name = "path_boolean_bench"
+harness = false
+
+[[bench]]
+name = "path_bounds_bench"
+harness = false
+
+[[bench]]
+name = "context_drawing_bench"
+harness = false
+
+[[bench]]
+name = "context_transform_bench"
+harness = false
+
+[[bench]]
+name = "text_rendering_bench"
+harness = false
+
+[[bench]]
+name = "filter_simd_bench"
+harness = false
+
+[[bench]]
+name = "gradient_bench"
+harness = false
+
+[[bench]]
+name = "image_pixel_bench"
+harness = false
+
+[[bench]]
+name = "buffer_pool_bench"
+harness = false
+
+[[bench]]
+name = "color_parsing_bench"
+harness = false
+
+[[bench]]
+name = "canvas_export_bench"
+harness = false
+
+[[bench]]
+name = "matrix_bench"
+harness = false
+
+[[bench]]
+name = "typography_bench"
+harness = false
+
+[[bench]]
+name = "pattern_bench"
 harness = false
 

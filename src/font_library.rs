@@ -43,6 +43,7 @@ pub struct CollectionKey {
 
 impl CollectionKey {
   /// Create a new CollectionKey from a TextStyle
+  #[inline]
   pub fn new(style: &TextStyle) -> Self {
     let families = style.font_families();
     let families = families.iter().collect::<Vec<&str>>().join(", ");
@@ -114,14 +115,16 @@ impl FontLibrary {
     }
     
     /// Execute a function with exclusive access to the FontLibrary instance
-    /// 
+    ///
     /// This is an alias for with_shared, provided for compatibility.
+    #[inline]
     pub fn with_exclusive<T, F>(f:F) -> T
       where F:FnOnce(&mut FontLibrary) -> T
     {
       Self::with_shared(f)
     }
 
+    #[inline]
     fn font_collection(&mut self) -> FontCollection{
       // lazily initialize font collection on first actual use
       if self.collection.is_none(){
@@ -171,9 +174,10 @@ impl FontLibrary {
     }
 
     /// Get a font manager that includes both system and dynamically loaded fonts
-    /// 
+    ///
     /// Returns a merged FontMgr containing system fonts, generic family mappings,
     /// and any fonts that have been dynamically loaded.
+    #[inline]
     pub fn font_mgr(&mut self) -> FontMgr {
       // collect non-system fonts in a provider
       let mut dyn_mgr = TypefaceFontProvider::new();
@@ -199,6 +203,7 @@ impl FontLibrary {
     }
 
     /// Get all available font family names
+    #[inline]
     pub fn families(&self) -> Vec<String>{
       let mut names:Vec<String> = self.mgr.family_names().collect();
       for (font, alias) in &self.fonts {
@@ -299,9 +304,10 @@ impl FontLibrary {
     }
 
     /// Update a TextStyle with a new font specification
-    /// 
+    ///
     /// Returns a new TextStyle with the specified font family, size, weight, and features,
     /// or None if the requested font family is not available.
+    #[inline]
     pub fn update_style(&mut self, orig_style:&TextStyle, spec: &FontSpec) -> Option<TextStyle>{
       let mut style = orig_style.clone();
 
@@ -323,8 +329,9 @@ impl FontLibrary {
     }
 
     /// Enable or disable font hinting and clear caches if changed
-    /// 
+    ///
     /// Font hinting improves text clarity at small sizes but may affect rendering performance.
+    #[inline]
     pub fn set_hinting(&mut self, hinting:bool) -> &mut Self{
       // skia's rasterizer cache doesn't take hinting into account, so manually invalidate if changed
       if hinting != self.collection_hinted{
@@ -340,6 +347,7 @@ impl FontLibrary {
     /// For variable fonts, this creates a specialized FontCollection with the exact
     /// weight instance for ALL matching variable fonts. For regular fonts, returns
     /// the standard collection.
+    #[inline]
     pub fn collect_fonts(&mut self, style: &TextStyle) -> FontCollection {
       let families = style.font_families();
       let families:Vec<&str> = families.iter().collect();
@@ -461,14 +469,16 @@ impl FontLibrary {
     }
 
     /// Check if a font family is available
+    #[inline]
     pub fn has_family(&self, family: &str) -> bool {
         self.families().contains(&family.to_string())
     }
 
     /// Get details about a font family
-    /// 
+    ///
     /// Returns weights, widths, and styles available for the family,
     /// or None if the family is not found.
+    #[inline]
     pub fn get_family_details(&self, family: &str) -> Option<FamilyDetails> {
         let (weights, widths, styles) = self.family_details(family);
         if weights.is_empty() {
@@ -496,6 +506,7 @@ impl FontLibrary {
     ///
     /// Returns the count of fonts that have been loaded via add_font_file,
     /// use_font, or use_font_as methods.
+    #[inline]
     pub fn font_count(&self) -> usize {
         self.fonts.len()
     }
@@ -504,6 +515,7 @@ impl FontLibrary {
     ///
     /// Returns the count of typefaces mapped to generic family names
     /// (serif, sans-serif, monospace, system-ui).
+    #[inline]
     pub fn generic_count(&self) -> usize {
         self.generics.len()
     }
@@ -512,6 +524,7 @@ impl FontLibrary {
     ///
     /// Returns true if the internal FontCollection has been created,
     /// which happens lazily on first font operation.
+    #[inline]
     pub fn is_collection_initialized(&self) -> bool {
         self.collection.is_some()
     }
@@ -519,6 +532,7 @@ impl FontLibrary {
     // Additional methods for compatibility with original API
     
     /// Get details about a font family (compatibility method)
+    #[inline]
     pub fn describe_family(&self, family: &str) -> Option<FamilyDetails> {
         let (weights, widths, styles) = self.family_details(family);
         if weights.is_empty() {
@@ -573,6 +587,7 @@ pub struct FontInfo {
 }
 
 impl FontInfo {
+    #[inline]
     fn from_typeface(typeface: &Typeface, file: String, alias: Option<String>) -> Self {
         let family = typeface.family_name();
         let style = typeface.font_style();

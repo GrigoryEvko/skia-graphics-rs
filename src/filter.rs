@@ -3,20 +3,73 @@
 #![allow(unused_variables)]
 #![allow(dead_code)]
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::Mutex;
+use lru::LruCache;
+use once_cell::sync::Lazy;
+use smallvec::SmallVec;
 use skia_safe::{Paint, Matrix, Point, Color, MaskFilter, ImageFilter as SkImageFilter,
                 BlurStyle, FilterMode, MipmapMode, SamplingOptions, TileMode, ColorSpace,
                 image_filters, color_filters, table_color_filter};
 use crate::utils::*;
 use crate::error::{Result, SkiaGraphicsError};
+use crate::simd_utils::{generate_contrast_lut_simd, generate_invert_lut_simd};
+
+/// LRU cache for contrast LUTs. Key is the f32 amount as raw bits.
+/// Cache size of 16 entries is sufficient for typical usage patterns where
+/// the same contrast values are reused across multiple filter applications.
+static CONTRAST_LUT_CACHE: Lazy<Mutex<LruCache<u32, [u8; 256]>>> =
+    Lazy::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(16).unwrap())));
+
+/// LRU cache for invert LUTs. Key is the f32 amount as raw bits.
+/// Cache size of 16 entries matches contrast cache for consistency.
+static INVERT_LUT_CACHE: Lazy<Mutex<LruCache<u32, [u8; 256]>>> =
+    Lazy::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(16).unwrap())));
+
+/// Retrieve a contrast LUT from cache or generate and cache it.
+/// Uses f32 bit representation as key to handle floating point equality correctly.
+#[inline]
+fn get_contrast_lut(amt: f32) -> [u8; 256] {
+    let key = amt.to_bits();
+    let mut cache = CONTRAST_LUT_CACHE.lock().unwrap();
+
+    if let Some(lut) = cache.get(&key) {
+        return *lut;
+    }
+
+    let lut = generate_contrast_lut_simd(amt);
+    cache.put(key, lut);
+    lut
+}
+
+/// Retrieve an invert LUT from cache or generate and cache it.
+/// Uses f32 bit representation as key to handle floating point equality correctly.
+#[inline]
+fn get_invert_lut(amt: f32) -> [u8; 256] {
+    let key = amt.to_bits();
+    let mut cache = INVERT_LUT_CACHE.lock().unwrap();
+
+    if let Some(lut) = cache.get(&key) {
+        return *lut;
+    }
+
+    let lut = generate_invert_lut_simd(amt);
+    cache.put(key, lut);
+    lut
+}
 
 /// Parse CSS filter functions with proper handling of nested parentheses.
-/// Returns vector of (filter_name, arguments) tuples.
+/// Returns SmallVec of (filter_name, arguments) tuples, stack-allocated for 1-4 filters.
 ///
 /// Standard regex with `[^)]*` fails on nested parens like
 /// `drop-shadow(10px 10px rgba(0,0,0,0.5))` because it stops at the first `)`
 /// inside rgba(). This parser tracks parenthesis depth for correct extraction.
-fn parse_filter_functions(css: &str) -> Vec<(&str, &str)> {
-    let mut results = Vec::new();
+///
+/// Uses SmallVec<4> to avoid heap allocation for common cases (most CSS filter
+/// strings contain 1-4 filter functions).
+#[inline]
+fn parse_filter_functions(css: &str) -> SmallVec<[(&str, &str); 4]> {
+    let mut results = SmallVec::new();
     let bytes = css.as_bytes();
     let mut i = 0;
 
@@ -73,6 +126,7 @@ fn parse_filter_functions(css: &str) -> Vec<(&str, &str)> {
 /// Color can be: #hex, rgb(), rgba(), hsl(), hsla(), or named color.
 /// Blur defaults to 0 when omitted per CSS spec.
 /// Color defaults to black when omitted (CSS uses currentColor, we use black).
+#[inline]
 fn parse_drop_shadow(args: &str) -> Option<(f32, f32, f32, Color)> {
     let args = args.trim();
     if args.is_empty() {
@@ -151,6 +205,7 @@ const DEFAULT_EM_SIZE: f32 = 16.0;
 ///
 /// **Limitation**: `em` units are converted assuming 16px base font size.
 /// For accurate `em` conversion with a known font size, use [`parse_length_with_em_size`].
+#[inline]
 fn parse_length(s: &str) -> Option<f32> {
     parse_length_with_em_size(s, DEFAULT_EM_SIZE)
 }
@@ -175,6 +230,7 @@ fn parse_length(s: &str) -> Option<f32> {
 /// // rem always uses root (16px), regardless of em_size
 /// assert_eq!(parse_length_with_em_size("2rem", 20.0), Some(32.0));
 /// ```
+#[inline]
 fn parse_length_with_em_size(s: &str, em_size: f32) -> Option<f32> {
     let s = s.trim();
     if s.ends_with("px") {
@@ -211,6 +267,7 @@ fn parse_length_with_em_size(s: &str, em_size: f32) -> Option<f32> {
 /// - rad: radians (2*PI per full circle)
 /// - grad: gradians (400 per full circle)
 /// - turn: turns (1 per full circle)
+#[inline]
 fn parse_angle(s: &str) -> Option<f32> {
     let s = s.trim();
     if s.ends_with("deg") {
@@ -347,6 +404,7 @@ impl Filter {
   }
   
   /// Apply filters to a paint object
+  #[inline]
   pub fn mix_into<'a>(&mut self, paint:&'a mut Paint, matrix:Matrix, raster:bool) -> &'a mut Paint {
     let filters = self.filters_for(matrix, raster);
     paint.set_image_filter(filters.image)
@@ -396,11 +454,7 @@ impl Filter {
             },
             "contrast" => {
               let amt = value.max(0.0);
-              let mut ramp = [0u8; 256];
-              for (i, val) in ramp.iter_mut().take(256).enumerate() {
-                let orig = i as f32;
-                *val = (127.0 + amt * orig - (127.0 * amt)).clamp(0.0, 255.0) as u8;
-              }
+              let ramp = get_contrast_lut(amt);
               let table = Some(&ramp);
               if let Some(color_table) = color_filters::table_argb(None, table, table, table){
                 image_filters::color_filter(color_table, chain, None)
@@ -420,11 +474,7 @@ impl Filter {
             },
             "invert" => {
               let amt = value.clamp(0.0, 1.0);
-              let mut ramp = [0u8; 256];
-              for (i, val) in ramp.iter_mut().take(256).enumerate().map(|(i,v)| (i as f32, v)) {
-                let (orig, inv) = (i, 255.0-i);
-                *val = (orig * (1.0 - amt) + inv * amt) as u8;
-              }
+              let ramp = get_invert_lut(amt);
               let table = Some(&ramp);
               if let Some(color_table) = color_filters::table_argb(None, table, table, table){
                 image_filters::color_filter(color_table, chain, None)
@@ -463,8 +513,7 @@ impl Filter {
               image_filters::color_filter(color_matrix, chain, None)
             },
             "hue-rotate" => {
-              let cos = to_radians(*value).cos();
-              let sin = to_radians(*value).sin();
+              let (sin, cos) = to_radians(*value).sin_cos();
               let color_matrix = color_filters::matrix_row_major(&[
                 (0.213 + cos*0.787 - sin*0.213), (0.715 - cos*0.715 - sin*0.715), (0.072 - cos*0.072 + sin*0.928), 0.0, 0.0,
                 (0.213 - cos*0.213 + sin*0.143), (0.715 + cos*0.285 + sin*0.140), (0.072 - cos*0.072 - sin*0.283), 0.0, 0.0,

@@ -40,6 +40,15 @@ Example with specific features:
 skia-graphics-rs = { version = "0.1.0", features = ["vulkan", "freetype"] }
 ```
 
+### Build Requirements
+
+Currently requires a local skia-bindings patch. Add to your `Cargo.toml`:
+
+```toml
+[patch.crates-io]
+skia-bindings = { path = "/tmp/rust-skia/skia-bindings" }
+```
+
 ## Quick Start
 
 ```rust

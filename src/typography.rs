@@ -3,8 +3,13 @@
 //! This module provides the Typesetter struct for laying out and measuring text,
 //! along with various utilities for font styling and text decoration.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::iter::zip;
+use std::hash::{Hash, Hasher};
+use std::collections::hash_map::DefaultHasher;
+use std::sync::Mutex;
+use std::num::NonZeroUsize;
 use serde_json::{json, Value};
 use skia_safe::{FontMetrics, Typeface, Paint, Point, Rect, Path as SkPath, Color};
 use skia_safe::font_style::{FontStyle, Weight, Width, Slant};
@@ -12,6 +17,8 @@ use skia_safe::textlayout::{
     Decoration, FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, RectHeightStyle, RectWidthStyle,
     TextAlign, TextDecoration, TextDecorationMode, TextDecorationStyle, TextDirection, TextStyle,
 };
+use once_cell::sync::Lazy;
+use lru::LruCache;
 use crate::font_library::FontLibrary;
 use crate::context::State;
 
@@ -21,12 +28,86 @@ use crate::context::State;
 
 const GALLEY:f32 = 100_000.0;
 
+/// Maximum number of cached text metrics entries
+const METRICS_CACHE_SIZE: usize = 64;
+
+/// Global LRU cache for text metrics to avoid expensive paragraph layout on repeated calls
+static METRICS_CACHE: Lazy<Mutex<LruCache<u64, Value>>> =
+    Lazy::new(|| Mutex::new(LruCache::new(NonZeroUsize::new(METRICS_CACHE_SIZE).unwrap())));
+
+/// Clear the text metrics cache.
+///
+/// Useful for testing or when memory pressure requires cache eviction.
+/// This is a no-op if the cache lock cannot be acquired.
+#[inline]
+pub fn clear_metrics_cache() {
+    if let Ok(mut cache) = METRICS_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+/// Get the current size of the metrics cache (number of cached entries).
+///
+/// Returns 0 if the cache lock cannot be acquired.
+#[inline]
+pub fn metrics_cache_len() -> usize {
+    METRICS_CACHE.lock().map(|c| c.len()).unwrap_or(0)
+}
+
+/// Compute a hash key for text metrics caching.
+///
+/// Includes all properties that affect paragraph layout and metrics calculation:
+/// - text content
+/// - font size, families, weight, width, slant
+/// - letter spacing, word spacing, baseline shift
+/// - width constraint
+/// - text direction, text alignment
+/// - leading (line height)
+/// - text_wrap setting
+/// - baseline type
+#[inline]
+fn metrics_cache_key(
+    text: &str,
+    font_size: f32,
+    font_families: &str,
+    font_weight: i32,
+    font_width: i32,
+    font_slant: Slant,
+    letter_spacing: f32,
+    word_spacing: f32,
+    baseline_shift: f32,
+    width: f32,
+    text_direction: TextDirection,
+    text_align: TextAlign,
+    leading: f32,
+    text_wrap: bool,
+    baseline: &Baseline,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    font_size.to_bits().hash(&mut hasher);
+    font_families.hash(&mut hasher);
+    font_weight.hash(&mut hasher);
+    font_width.hash(&mut hasher);
+    std::mem::discriminant(&font_slant).hash(&mut hasher);
+    letter_spacing.to_bits().hash(&mut hasher);
+    word_spacing.to_bits().hash(&mut hasher);
+    baseline_shift.to_bits().hash(&mut hasher);
+    width.to_bits().hash(&mut hasher);
+    std::mem::discriminant(&text_direction).hash(&mut hasher);
+    std::mem::discriminant(&text_align).hash(&mut hasher);
+    leading.to_bits().hash(&mut hasher);
+    text_wrap.hash(&mut hasher);
+    std::mem::discriminant(baseline).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Text layout engine for measuring and rendering text
-/// 
+///
 /// Typesetter handles all aspects of text layout including font selection,
 /// line breaking, text alignment, and baseline positioning.
-pub struct Typesetter {
-  text: String,
+pub struct Typesetter<'a> {
+  text: Cow<'a, str>,
   width: f32,
   baseline: Baseline,
   typefaces: FontCollection,
@@ -36,9 +117,9 @@ pub struct Typesetter {
   text_wrap: bool,
 }
 
-impl Typesetter {
+impl<'a> Typesetter<'a> {
   /// Create a new typesetter with the given state and text
-  pub fn new(state:&State, text: &str, width:Option<f32>) -> Self {
+  pub fn new(state: &State, text: &'a str, width: Option<f32>) -> Self {
     let (char_style, graf_style, text_decoration, baseline, text_wrap) = state.typography();
     let typefaces = FontLibrary::with_shared(|lib|
       lib
@@ -46,12 +127,14 @@ impl Typesetter {
         .collect_fonts(&char_style)
     );
     let width = width.unwrap_or(GALLEY);
-    let text = match text_wrap{
-      true => text.to_string(),
-      false => text.replace("\n", " ")
+    // Avoid allocation when text_wrap is true and no newline replacement is needed
+    let text: Cow<'a, str> = if !text_wrap && text.contains('\n') {
+      Cow::Owned(text.replace("\n", " "))
+    } else {
+      Cow::Borrowed(text)
     };
 
-    Typesetter{text, width, baseline, typefaces, char_style, graf_style, text_decoration, text_wrap}
+    Typesetter { text, width, baseline, typefaces, char_style, graf_style, text_decoration, text_wrap }
   }
 
   /// Layout the text and return the paragraph and offset
@@ -84,7 +167,56 @@ impl Typesetter {
   }
 
   /// Get detailed text metrics as JSON
+  ///
+  /// Results are cached using an LRU cache to avoid expensive paragraph layout
+  /// on repeated calls with identical text and style properties.
   pub fn metrics(&self) -> Value {
+    // Build cache key from all properties that affect layout
+    let families: String = self.char_style.font_families().iter()
+      .map(ToString::to_string)
+      .collect::<Vec<String>>()
+      .join(",");
+    let font_style = self.char_style.font_style();
+    let key = metrics_cache_key(
+      &self.text,
+      self.char_style.font_size(),
+      &families,
+      *font_style.weight(),
+      *font_style.width(),
+      font_style.slant(),
+      self.char_style.letter_spacing(),
+      self.char_style.word_spacing(),
+      self.char_style.baseline_shift(),
+      self.width,
+      self.graf_style.text_direction(),
+      self.graf_style.text_align(),
+      self.graf_style.strut_style().leading(),
+      self.text_wrap,
+      &self.baseline,
+    );
+
+    // Check cache first
+    if let Ok(mut cache) = METRICS_CACHE.lock() {
+      if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+      }
+    }
+
+    // Compute metrics (cache miss)
+    let result = self.compute_metrics();
+
+    // Store result in cache
+    if let Ok(mut cache) = METRICS_CACHE.lock() {
+      cache.put(key, result.clone());
+    }
+
+    result
+  }
+
+  /// Internal method that performs the actual metrics computation.
+  ///
+  /// This is separated from `metrics()` to allow caching at the higher level.
+  fn compute_metrics(&self) -> Value {
     let (mut paragraph, origin) = self.layout(&Paint::default());
     let mut line_rects:Vec<Rect> = vec![]; // accumulate line rects to calculate full bounds
 
@@ -224,7 +356,8 @@ impl Typesetter {
     path
   }
 
-  fn alignment_offset(&self) -> f32{
+  #[inline]
+  fn alignment_offset(&self) -> f32 {
     // convert start/end to left/right depending on writing system
     let gravity = match (self.graf_style.text_direction(), self.graf_style.text_align()){
       (TextDirection::LTR, TextAlign::Start) | (TextDirection::RTL, TextAlign::End) => TextAlign::Left,
@@ -245,24 +378,55 @@ impl Typesetter {
   }
 }
 
-//
-// Convert utf-8 byte indices -> utf-16 codepoint indices
-//
-fn utf16_range(text:&str, byte_range:&Range<usize>) -> Range<usize>{
-  let chars:Vec<(usize, usize)> = text.char_indices()
-    .map(|(idx, c)| (idx, c.len_utf16()))
-    .collect::<Vec<(usize, usize)>>();
+/// Convert UTF-8 byte indices to UTF-16 codepoint indices.
+///
+/// Single-pass O(1) space algorithm that iterates only up to `byte_range.end`.
+///
+/// # Arguments
+///
+/// * `text` - The UTF-8 text string
+/// * `byte_range` - A range of byte indices in the UTF-8 string
+///
+/// # Returns
+///
+/// A range of UTF-16 codepoint indices corresponding to the byte range.
+///
+/// # Examples
+///
+/// ```
+/// use skia_graphics_rs::typography::utf16_range;
+/// use std::ops::Range;
+///
+/// // ASCII text: 1 byte = 1 UTF-16 unit
+/// let ascii = "Hello";
+/// assert_eq!(utf16_range(ascii, &(0..5)), 0..5);
+///
+/// // Multi-byte UTF-8: "Hello " + 2 Chinese characters (3 bytes each)
+/// let unicode = "Hello \u{4e2d}\u{6587}"; // "Hello 中文"
+/// // Byte 0..6 = "Hello " -> UTF-16 0..6
+/// assert_eq!(utf16_range(unicode, &(0..6)), 0..6);
+/// // Byte 6..9 = first Chinese char (3 bytes) -> UTF-16 6..7 (1 unit)
+/// assert_eq!(utf16_range(unicode, &(6..9)), 6..7);
+/// ```
+#[inline]
+pub fn utf16_range(text: &str, byte_range: &Range<usize>) -> Range<usize> {
+    let mut utf16_start = 0;
+    let mut utf16_pos = 0;
+    let mut found_start = false;
 
-  // find the char indices corresponding to the byte range endpoints
-  let start = chars.iter().position(|(i, _)| *i >= byte_range.start).unwrap_or(0);
-  let end = chars.iter().rposition(|(i, _)| *i < byte_range.end).map(|i| i + 1).unwrap_or(start);
+    for (byte_idx, c) in text.char_indices() {
+        // Must check start BEFORE end to handle empty ranges correctly
+        if byte_idx >= byte_range.start && !found_start {
+            utf16_start = utf16_pos;
+            found_start = true;
+        }
+        if byte_idx >= byte_range.end {
+            return utf16_start..utf16_pos;
+        }
+        utf16_pos += c.len_utf16();
+    }
 
-  // sum up the number of utf-16 code units needed for all chars in the range
-  let sum = |a,b|{a+b};
-  let len = |&(_, len)|{len};
-  let head = chars.iter().take(start).map(len).reduce(sum).unwrap_or(0);
-  let tail = chars.iter().skip(start).take(end-start).map(len).reduce(sum).unwrap_or(head);
-  head..head+tail
+    utf16_start..utf16_pos
 }
 
 /// Specification for a font including family, size, and style attributes
@@ -290,12 +454,14 @@ pub struct FontSpec {
 
 impl FontSpec {
   /// Create a new FontSpec with a different width
-  pub fn with_width(&self, width:Width) -> Self{
-    Self{width, ..self.clone()}
+  #[inline]
+  pub fn with_width(&self, width: Width) -> Self {
+    Self { width, ..self.clone() }
   }
 
   /// Get the Skia FontStyle for this specification
-  pub fn style(&self) -> FontStyle{
+  #[inline]
+  pub fn style(&self) -> FontStyle {
     FontStyle::new(self.weight, self.width, self.slant)
   }
 }
@@ -353,16 +519,20 @@ pub fn typeface_wght_range(font:&Typeface) -> Vec<i32>{
 }
 
 /// Convert a slant name to Skia Slant enum
-pub fn to_slant(slant_name:&str) -> Slant{
-  match slant_name.to_lowercase().as_str(){
-    "italic" => Slant::Italic,
-    "oblique" => Slant::Oblique,
-    _ => Slant::Upright
+#[inline]
+pub fn to_slant(slant_name: &str) -> Slant {
+  if slant_name.eq_ignore_ascii_case("italic") {
+    Slant::Italic
+  } else if slant_name.eq_ignore_ascii_case("oblique") {
+    Slant::Oblique
+  } else {
+    Slant::Upright
   }
 }
 
 /// Convert a Skia Slant to a string name
-pub fn from_slant(slant:Slant) -> String{
+#[inline]
+pub fn from_slant(slant: Slant) -> String {
   match slant {
     Slant::Upright => "normal",
     Slant::Italic => "italic",
@@ -371,22 +541,32 @@ pub fn from_slant(slant:Slant) -> String{
 }
 
 /// Convert a width name to Skia Width enum
-pub fn to_width(width_name:&str) -> Width{
-  match width_name.to_lowercase().as_str(){
-    "ultra-condensed" => Width::ULTRA_CONDENSED,
-    "extra-condensed" => Width::EXTRA_CONDENSED,
-    "condensed" => Width::CONDENSED,
-    "semi-condensed" => Width::SEMI_CONDENSED,
-    "semi-expanded" => Width::SEMI_EXPANDED,
-    "expanded" => Width::EXPANDED,
-    "extra-expanded" => Width::EXTRA_EXPANDED,
-    "ultra-expanded" => Width::ULTRA_EXPANDED,
-    _ => Width::NORMAL,
+#[inline]
+pub fn to_width(width_name: &str) -> Width {
+  if width_name.eq_ignore_ascii_case("ultra-condensed") {
+    Width::ULTRA_CONDENSED
+  } else if width_name.eq_ignore_ascii_case("extra-condensed") {
+    Width::EXTRA_CONDENSED
+  } else if width_name.eq_ignore_ascii_case("condensed") {
+    Width::CONDENSED
+  } else if width_name.eq_ignore_ascii_case("semi-condensed") {
+    Width::SEMI_CONDENSED
+  } else if width_name.eq_ignore_ascii_case("semi-expanded") {
+    Width::SEMI_EXPANDED
+  } else if width_name.eq_ignore_ascii_case("expanded") {
+    Width::EXPANDED
+  } else if width_name.eq_ignore_ascii_case("extra-expanded") {
+    Width::EXTRA_EXPANDED
+  } else if width_name.eq_ignore_ascii_case("ultra-expanded") {
+    Width::ULTRA_EXPANDED
+  } else {
+    Width::NORMAL
   }
 }
 
 /// Convert a Skia Width to a string name
-pub fn from_width(width:Width) -> String{
+#[inline]
+pub fn from_width(width: Width) -> String {
   match width {
     w if w == Width::ULTRA_CONDENSED => "ultra-condensed",
     w if w == Width::EXTRA_CONDENSED => "extra-condensed",
@@ -401,22 +581,29 @@ pub fn from_width(width:Width) -> String{
 }
 
 /// Convert text alignment name to Skia TextAlign enum
-pub fn to_text_align(mode_name:&str) -> Option<TextAlign>{
-  let mode = match mode_name.to_lowercase().as_str(){
-    "left" => TextAlign::Left,
-    "right" => TextAlign::Right,
-    "center" => TextAlign::Center,
-    "justify" => TextAlign::Justify,
-    "start" => TextAlign::Start,
-    "end" => TextAlign::End,
-    _ => return None
-  };
-  Some(mode)
+#[inline]
+pub fn to_text_align(mode_name: &str) -> Option<TextAlign> {
+  if mode_name.eq_ignore_ascii_case("left") {
+    Some(TextAlign::Left)
+  } else if mode_name.eq_ignore_ascii_case("right") {
+    Some(TextAlign::Right)
+  } else if mode_name.eq_ignore_ascii_case("center") {
+    Some(TextAlign::Center)
+  } else if mode_name.eq_ignore_ascii_case("justify") {
+    Some(TextAlign::Justify)
+  } else if mode_name.eq_ignore_ascii_case("start") {
+    Some(TextAlign::Start)
+  } else if mode_name.eq_ignore_ascii_case("end") {
+    Some(TextAlign::End)
+  } else {
+    None
+  }
 }
 
 /// Convert Skia TextAlign to a string name
-pub fn from_text_align(mode:TextAlign) -> String{
-  match mode{
+#[inline]
+pub fn from_text_align(mode: TextAlign) -> String {
+  match mode {
     TextAlign::Left => "left",
     TextAlign::Right => "right",
     TextAlign::Center => "center",
@@ -444,22 +631,29 @@ pub enum Baseline {
 }
 
 /// Convert baseline name to Baseline enum
-pub fn to_text_baseline(mode_name:&str) -> Option<Baseline>{
-  let mode = match mode_name.to_lowercase().as_str(){
-    "top" => Baseline::Top,
-    "hanging" => Baseline::Hanging,
-    "middle" => Baseline::Middle,
-    "alphabetic" => Baseline::Alphabetic,
-    "ideographic" => Baseline::Ideographic,
-    "bottom" => Baseline::Bottom,
-    _ => return None
-  };
-  Some(mode)
+#[inline]
+pub fn to_text_baseline(mode_name: &str) -> Option<Baseline> {
+  if mode_name.eq_ignore_ascii_case("top") {
+    Some(Baseline::Top)
+  } else if mode_name.eq_ignore_ascii_case("hanging") {
+    Some(Baseline::Hanging)
+  } else if mode_name.eq_ignore_ascii_case("middle") {
+    Some(Baseline::Middle)
+  } else if mode_name.eq_ignore_ascii_case("alphabetic") {
+    Some(Baseline::Alphabetic)
+  } else if mode_name.eq_ignore_ascii_case("ideographic") {
+    Some(Baseline::Ideographic)
+  } else if mode_name.eq_ignore_ascii_case("bottom") {
+    Some(Baseline::Bottom)
+  } else {
+    None
+  }
 }
 
 /// Convert Baseline to a string name
-pub fn from_text_baseline(mode:Baseline) -> String{
-  match mode{
+#[inline]
+pub fn from_text_baseline(mode: Baseline) -> String {
+  match mode {
     Baseline::Top => "top",
     Baseline::Hanging => "hanging",
     Baseline::Middle => "middle",
@@ -489,7 +683,8 @@ impl Baseline {
   ///
   /// Reference: Chromium's TextMetrics::GetFontBaseline implementation
   /// <https://github.com/chromium/chromium/blob/main/third_party/blink/renderer/core/html/canvas/text_metrics.cc>
-  pub fn get_offset(&self, style:&TextStyle) -> f32 {
+  #[inline]
+  pub fn get_offset(&self, style: &TextStyle) -> f32 {
     let FontMetrics{mut ascent, mut descent, ..} = style.font_metrics();
     ascent -= style.baseline_shift();  // offsets are defined relative to the alphabetic baseline, so
     descent -= style.baseline_shift(); // compensate for any other textBaseline setting
@@ -530,7 +725,8 @@ impl Default for DecorationStyle {
 
 impl DecorationStyle {
   /// Convert to Skia Decoration for text layout
-  pub fn for_layout(&self, style:&TextStyle, text_color:Color) -> Decoration{
+  #[inline]
+  pub fn for_layout(&self, style: &TextStyle, text_color: Color) -> Decoration {
     // convert `size` into a multiple of the current font's default thickness
     let em_size = style.font_size();
     let thickness = style.font_metrics()
@@ -608,21 +804,23 @@ impl Spacing {
     }
 
   /// Parse spacing from raw values
-  pub fn parse(raw_size:f32, unit:String, px_size:f32) -> Option<Self>{
-    let main_size = match unit.as_str(){
+  #[inline]
+  pub fn parse(raw_size: f32, unit: String, px_size: f32) -> Option<Self> {
+    let main_size = match unit.as_str() {
       "em" | "rem" => raw_size,
       _ => px_size
     };
 
-    match main_size.is_nan(){
-      false => Some(Self{raw_size, unit, px_size}),
+    match main_size.is_nan() {
+      false => Some(Self { raw_size, unit, px_size }),
       true => None
     }
   }
 
   /// Convert to pixels using the given em size
-  pub fn in_px(&self, em_size:f32) -> f32{
-    match self.unit.as_str(){
+  #[inline]
+  pub fn in_px(&self, em_size: f32) -> f32 {
+    match self.unit.as_str() {
       "em" | "rem" => self.raw_size * em_size,
       _ => self.px_size
     }

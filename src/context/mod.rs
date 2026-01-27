@@ -4,6 +4,7 @@
 //! drawing API, managing graphics state and rendering operations.
 
 use std::cell::RefCell;
+use smallvec::SmallVec;
 use skia_safe::{
     Canvas as SkCanvas, Paint, Path, PathOp, Image, Contains,
   Rect, IRect, Point, Size, Color, Color4f, ColorSpace, ColorType,
@@ -79,6 +80,9 @@ pub struct Context2D {
 pub struct State {
   clip: Option<Path>,
   matrix: Matrix,
+  /// Cached inverse of the transformation matrix.
+  /// Set to None when the matrix changes, lazily computed on first access.
+  cached_inverse: Option<Matrix>,
   paint: Paint,
 
   fill_style: Dye,
@@ -92,7 +96,7 @@ pub struct State {
   line_join: Join,
   miter_limit: f32,
   line_dash_offset: f32,
-  line_dash_list: Vec<f32>,
+  line_dash_list: SmallVec<[f32; 8]>,
   line_dash_marker: Option<Path>,
   line_dash_fit: path_1d_path_effect::Style,
 
@@ -145,6 +149,7 @@ impl Default for State {
     State {
       clip: None,
       matrix: Matrix::new_identity(),
+      cached_inverse: None,
 
       paint,
       stroke_style: Dye::Color(BLACK),
@@ -154,7 +159,7 @@ impl Default for State {
       line_join: Join::Miter,
       miter_limit: 10.0,
       line_dash_offset: 0.0,
-      line_dash_list: vec![],
+      line_dash_list: SmallVec::new(),
       line_dash_marker: None,
       line_dash_fit: path_1d_path_effect::Style::Rotate,
 
@@ -191,6 +196,7 @@ impl State {
   ///
   /// State fields `text_align` and `text_direction` are the source of truth.
   /// This method syncs them to the cloned `graf_style` to ensure consistency.
+  #[inline]
   pub fn typography(&self) -> (TextStyle, ParagraphStyle, DecorationStyle, Baseline, bool) {
     let mut char_style = self.char_style.clone(); // use font size & style to calculate spacing
     char_style.set_word_spacing(self.word_spacing.in_px(char_style.font_size()));
@@ -236,11 +242,13 @@ impl State {
     ( char_style, graf_style, self.text_decoration.clone(), self.text_baseline, self.text_wrap )
   }
 
+  #[inline]
   fn dye(&self, style:PaintStyle) -> &Dye{
     if style == PaintStyle::Stroke{ &self.stroke_style }
     else{ &self.fill_style }
   }
 
+  #[inline]
   fn texture(&self, style:PaintStyle) -> Option<&CanvasTexture>{
     match self.dye(style) {
       Dye::Texture(texture) => Some(texture),
@@ -269,12 +277,28 @@ impl Context2D {
     Self::new(300.0, 150.0)
   }
 
-  /// Convert screen coordinates to local coordinates
-  pub fn in_local_coordinates(&mut self, x: f32, y: f32) -> Point{
-    match self.state.matrix.invert(){
+  /// Convert screen coordinates to local coordinates.
+  ///
+  /// Uses a cached inverse matrix to avoid recomputing the inverse on every call.
+  /// The cache is automatically invalidated when the transformation matrix changes.
+  #[inline]
+  pub fn in_local_coordinates(&mut self, x: f32, y: f32) -> Point {
+    // Lazily compute and cache the inverse matrix
+    if self.state.cached_inverse.is_none() {
+      self.state.cached_inverse = self.state.matrix.invert();
+    }
+    match self.state.cached_inverse {
       Some(inverse) => inverse.map_point((x, y)),
       None => (x, y).into()
     }
+  }
+
+  /// Invalidate the cached inverse matrix.
+  ///
+  /// Must be called whenever the transformation matrix is modified.
+  #[inline]
+  fn invalidate_matrix_cache(&mut self) {
+    self.state.cached_inverse = None;
   }
 
   /// Execute function with access to the page recorder
@@ -298,6 +322,7 @@ impl Context2D {
     where F:FnOnce(&mut Matrix) -> &Matrix
   {
     f(&mut self.state.matrix);
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder|{
       recorder.set_matrix(self.state.matrix);
     });
@@ -362,8 +387,13 @@ impl Context2D {
 
   }
 
-  /// Transform a list of coordinates using the current transformation matrix
-  pub fn map_points(&self, coords:&[f32]) -> Vec<Point>{
+  /// Transform a list of coordinates using the current transformation matrix.
+  ///
+  /// Uses SmallVec with inline capacity for 8 points to avoid heap allocation
+  /// in the common case (most 2D operations use 2-8 points: lines, rectangles,
+  /// bezier curves). Falls back to heap for larger point sets.
+  #[inline]
+  pub fn map_points(&self, coords: &[f32]) -> SmallVec<[Point; 8]> {
     coords.chunks_exact(2)
           .map(|pair| self.state.matrix.map_point((pair[0], pair[1])))
           .collect()
@@ -393,12 +423,14 @@ impl Context2D {
   }
 
   /// Save the current graphics state
+  #[inline]
   pub fn push(&mut self){
     let new_state = self.state.clone();
     self.stack.push(new_state);
   }
 
   /// Restore the previous graphics state
+  #[inline]
   pub fn pop(&mut self){
     // don't do anything if we're already back at the initial stack frame
     if let Some(old_state) = self.stack.pop(){
@@ -411,7 +443,17 @@ impl Context2D {
     }
   }
 
+  /// Get a reference to the current graphics state.
+  ///
+  /// This is useful for creating a Typesetter directly or inspecting
+  /// the current typography/drawing state.
+  #[inline]
+  pub fn get_state(&self) -> &State {
+    &self.state
+  }
+
   /// Move to a point if the current path is empty
+  #[inline]
   pub fn scoot(&mut self, point:Point){
     // update initial point if first drawing command isn't a moveTo
     if self.path.is_empty(){
@@ -421,9 +463,14 @@ impl Context2D {
 
   /// Draw a path with the specified style and fill rule
   pub fn draw_path(&mut self, path:Option<Path>, style:PaintStyle, rule:Option<PathFillType>){
+    // Pre-compute cached inverse if needed (before closure to avoid borrow issues)
+    if path.is_none() && self.state.cached_inverse.is_none() {
+      self.state.cached_inverse = self.state.matrix.invert();
+    }
+    let cached_inverse = self.state.cached_inverse;
     let mut path = path.unwrap_or_else(|| {
       // the current path has already incorporated its transform state
-      let inverse = self.state.matrix.invert().unwrap_or_default();
+      let inverse = cached_inverse.unwrap_or_default();
       self.path.transform(&inverse).path
     });
     path.set_fill_type(rule.unwrap_or(PathFillType::Winding));
@@ -718,7 +765,7 @@ impl Context2D {
   /// the x, y coordinates for the text origin.
   pub fn outline_text_at(&self, text: &str, x: f32, y: f32, width: Option<f32>) -> crate::path::Path2D {
     let path = Typesetter::new(&self.state, text, width).path((x, y));
-    crate::path::Path2D { path }
+    crate::path::Path2D::from_skia_path(path)
   }
 
   /// Create a paint object for drawing operations.
@@ -822,21 +869,25 @@ impl Context2D {
   // HTML5 Canvas API compatibility methods
   
   /// Add an arc to the path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn arc(&mut self, x: f32, y: f32, radius: f32, start_angle: f32, end_angle: f32, anticlockwise: bool) {
     self.path.arc(x, y, radius, start_angle, end_angle, anticlockwise);
   }
   
   /// Add an ellipse to the path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn ellipse(&mut self, x: f32, y: f32, radius_x: f32, radius_y: f32, rotation: f32, start_angle: f32, end_angle: f32, anticlockwise: bool) {
     let _ = self.path.ellipse(x, y, radius_x, radius_y, rotation, start_angle, end_angle, anticlockwise);
   }
   
   /// Add a rectangle to the path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn rect(&mut self, x: f32, y: f32, width: f32, height: f32) {
     self.path.rect(x, y, width, height);
   }
   
   /// Add a rounded rectangle to the path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn round_rect(&mut self, x: f32, y: f32, width: f32, height: f32, radii: Vec<f32>) {
     // Convert the radii vector to the required format
     // If fewer than 4 radii provided, use the same radius for all corners
@@ -860,46 +911,55 @@ impl Context2D {
   }
   
   /// Fill the current path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn fill(&mut self) {
     self.draw_path(None, PaintStyle::Fill, None);
   }
   
   /// Fill the current path with the specified fill rule (HTML5 Canvas API compatible)
+  #[inline]
   pub fn fill_with_rule(&mut self, fill_rule: PathFillType) {
     self.draw_path(None, PaintStyle::Fill, Some(fill_rule));
   }
   
   /// Stroke the current path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn stroke(&mut self) {
     self.draw_path(None, PaintStyle::Stroke, None);
   }
   
   /// Clip to the current path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn clip(&mut self) {
     self.clip_path(None, PathFillType::Winding);
   }
 
   /// Clip to the current path with the specified fill rule (HTML5 Canvas API compatible)
+  #[inline]
   pub fn clip_with_rule(&mut self, fill_rule: PathFillType) {
     self.clip_path(None, fill_rule);
   }
   
   /// Fill a specific path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn fill_path(&mut self, path: &Path2D) {
     self.draw_path(Some(path.path.clone()), PaintStyle::Fill, None);
   }
   
   /// Fill a specific path with the specified fill rule (HTML5 Canvas API compatible)
+  #[inline]
   pub fn fill_path_with_rule(&mut self, path: &Path2D, fill_rule: PathFillType) {
     self.draw_path(Some(path.path.clone()), PaintStyle::Fill, Some(fill_rule));
   }
   
   /// Stroke a specific path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn stroke_path(&mut self, path: &Path2D) {
     self.draw_path(Some(path.path.clone()), PaintStyle::Stroke, None);
   }
   
   /// Get the current transformation matrix (HTML5 Canvas API compatible)
+  #[inline]
   pub fn current_transform(&self) -> Matrix {
     self.state.matrix
   }
@@ -908,12 +968,14 @@ impl Context2D {
   /// Set the current transformation matrix (HTML5 Canvas API compatible)
   pub fn set_current_transform(&mut self, matrix: &Matrix) {
     self.state.matrix = *matrix;
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
   }
   
   /// Get the current font string (HTML5 Canvas API compatible)
+  #[inline]
   pub fn font(&self) -> &str {
     &self.state.font
   }
@@ -949,7 +1011,7 @@ impl Context2D {
     // Use floor() to match original implementation
     let crop = IRect::from_xywh(x.floor() as i32, y.floor() as i32, width.floor() as i32, height.floor() as i32);
     let opts = ExportOptions {
-      format: "rgba".to_string(),
+      format: std::borrow::Cow::Borrowed("rgba"),
       quality: 1.0,
       density: 1.0,
       outline: false,
@@ -1016,21 +1078,25 @@ impl Context2D {
   }
   
   /// Begin a new path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn begin_path(&mut self) {
     self.path = Path2D::new();
   }
   
   /// Close the current path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn close_path(&mut self) {
     self.path.close();
   }
   
   /// Move to a point (HTML5 Canvas API compatible)
+  #[inline]
   pub fn move_to(&mut self, x: f32, y: f32) {
     self.path.move_to(x, y);
   }
   
   /// Draw a line to a point (HTML5 Canvas API compatible)
+  #[inline]
   pub fn line_to(&mut self, x: f32, y: f32) {
     if self.path.is_empty() {
       self.path.move_to(x, y);
@@ -1039,6 +1105,7 @@ impl Context2D {
   }
   
   /// Add a quadratic curve to the path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn quadratic_curve_to(&mut self, cpx: f32, cpy: f32, x: f32, y: f32) {
     if self.path.is_empty() {
       self.path.move_to(cpx, cpy);
@@ -1047,6 +1114,7 @@ impl Context2D {
   }
   
   /// Add a cubic bezier curve to the path (HTML5 Canvas API compatible)
+  #[inline]
   pub fn bezier_curve_to(&mut self, cp1x: f32, cp1y: f32, cp2x: f32, cp2y: f32, x: f32, y: f32) {
     if self.path.is_empty() {
       self.path.move_to(cp1x, cp1y);
@@ -1055,6 +1123,7 @@ impl Context2D {
   }
 
   /// Add a conic curve to the current path (Skia extension)
+  #[inline]
   pub fn conic_curve_to(&mut self, cpx: f32, cpy: f32, x: f32, y: f32, weight: f32) {
     if self.path.is_empty() {
       self.path.move_to(cpx, cpy);
@@ -1063,6 +1132,7 @@ impl Context2D {
   }
   
   /// Add an arc to the path with tangent points (HTML5 Canvas API compatible)
+  #[inline]
   pub fn arc_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, radius: f32) {
     if self.path.is_empty() {
       self.path.move_to(x1, y1);
@@ -1086,6 +1156,7 @@ impl Context2D {
   }
   
   /// Clear a rectangular area (HTML5 Canvas API compatible)
+  #[inline]
   pub fn clear_rect(&mut self, x: f32, y: f32, width: f32, height: f32) {
     let rect = Rect::from_xywh(x, y, width, height);
     self.clear_rect_with_rect(&rect);
@@ -1202,6 +1273,7 @@ impl Context2D {
   }
   
   /// Check if the rendering context has been lost (always returns false for now)
+  #[inline]
   pub fn is_context_lost(&self) -> bool {
     false // Context loss is not implemented in this implementation
   }
@@ -1217,21 +1289,25 @@ impl Context2D {
   }
 
   /// Save the current graphics state (returns self for chaining)
+  #[inline]
   pub fn save(&mut self) -> &mut Self {
     self.push();
     self
   }
   
   /// Restore the previous graphics state (returns self for chaining)
+  #[inline]
   pub fn restore(&mut self) -> &mut Self {
     self.pop();
     self
   }
   
   /// Translate the coordinate system (returns self for chaining)
+  #[inline]
   pub fn translate(&mut self, x: f32, y: f32) -> &mut Self {
     let matrix = Matrix::translate((x, y));
     self.state.matrix = Matrix::concat(&self.state.matrix, &matrix);
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
@@ -1239,11 +1315,13 @@ impl Context2D {
   }
   
   /// Rotate the coordinate system by angle in radians (returns self for chaining)
+  #[inline]
   pub fn rotate(&mut self, angle: f32) -> &mut Self {
     // Convert radians to degrees as Skia expects degrees
     let degrees = angle.to_degrees();
     let matrix = Matrix::rotate_deg(degrees);
     self.state.matrix = Matrix::concat(&self.state.matrix, &matrix);
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
@@ -1251,9 +1329,11 @@ impl Context2D {
   }
   
   /// Scale the coordinate system (returns self for chaining)
+  #[inline]
   pub fn scale(&mut self, x: f32, y: f32) -> &mut Self {
     let matrix = Matrix::scale((x, y));
     self.state.matrix = Matrix::concat(&self.state.matrix, &matrix);
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
@@ -1270,9 +1350,11 @@ impl Context2D {
   /// ```
   ///
   /// Skia from_affine expects: [scaleX, skewY, skewX, scaleY, transX, transY]
+  #[inline]
   pub fn transform(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> &mut Self {
     let matrix = Matrix::from_affine(&[a, b, c, d, e, f]);
     self.state.matrix = Matrix::concat(&self.state.matrix, &matrix);
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
@@ -1289,8 +1371,10 @@ impl Context2D {
   /// ```
   ///
   /// Skia from_affine expects: [scaleX, skewY, skewX, scaleY, transX, transY]
+  #[inline]
   pub fn set_transform(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> &mut Self {
     self.state.matrix = Matrix::from_affine(&[a, b, c, d, e, f]);
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
@@ -1298,6 +1382,7 @@ impl Context2D {
   }
   
   /// Get the current transformation matrix as a DOMMatrix
+  #[inline]
   pub fn get_transform(&self) -> DOMMatrix {
     // Convert Skia Matrix to DOMMatrix
     DOMMatrix::from_2d(
@@ -1311,8 +1396,10 @@ impl Context2D {
   }
   
   /// Set the transformation using a DOMMatrix
+  #[inline]
   pub fn set_transform_matrix(&mut self, matrix: &DOMMatrix) -> &mut Self {
     self.state.matrix = matrix.to_skia_matrix();
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
@@ -1320,8 +1407,10 @@ impl Context2D {
   }
   
   /// Reset the transformation matrix to identity
+  #[inline]
   pub fn reset_transform(&mut self) -> &mut Self {
     self.state.matrix = Matrix::new_identity();
+    self.invalidate_matrix_cache();
     self.with_recorder(|mut recorder| {
       recorder.set_matrix(self.state.matrix);
     });
@@ -1329,6 +1418,7 @@ impl Context2D {
   }
   
   /// Fill a rectangle with the current fill style
+  #[inline]
   pub fn fill_rect(&mut self, x: f32, y: f32, width: f32, height: f32) -> &mut Self {
     let rect = Rect::from_xywh(x, y, width, height);
     let mut path = Path::new();
@@ -1338,6 +1428,7 @@ impl Context2D {
   }
   
   /// Stroke a rectangle with the current stroke style
+  #[inline]
   pub fn stroke_rect(&mut self, x: f32, y: f32, width: f32, height: f32) -> &mut Self {
     let rect = Rect::from_xywh(x, y, width, height);
     let mut path = Path::new();
@@ -1361,58 +1452,69 @@ impl Context2D {
   // Getter/setter methods for common properties
   
   /// Get the current fill style
+  #[inline]
   pub fn fill_style(&self) -> &Dye {
     &self.state.fill_style
   }
   
   /// Set the fill style (returns self for chaining)
+  #[inline]
   pub fn set_fill_style(&mut self, dye: Dye) -> &mut Self {
     self.state.fill_style = dye;
     self
   }
   
   /// Set the fill style from a CSS color string
+  #[inline]
   pub fn set_fill_style_string(&mut self, css_color: &str) -> &mut Self {
     self.set_fill_style(Dye::from(css_color))
   }
   
   /// Set the fill style from RGBA color components
+  #[inline]
   pub fn set_fill_style_color(&mut self, r: u8, g: u8, b: u8, a: u8) -> &mut Self {
     self.set_fill_style(Dye::Color(Color::from_argb(a, r, g, b)))
   }
   
   /// Set the fill style from a gradient
+  #[inline]
   pub fn set_fill_style_gradient(&mut self, gradient: &CanvasGradient) -> &mut Self {
     self.set_fill_style(Dye::Gradient(gradient.clone()))
   }
   
   /// Get the current stroke style
+  #[inline]
   pub fn stroke_style(&self) -> &Dye {
     &self.state.stroke_style
   }
   
   /// Set the stroke style (returns self for chaining)
+  #[inline]
   pub fn set_stroke_style(&mut self, dye: Dye) -> &mut Self {
     self.state.stroke_style = dye;
     self
   }
   
   /// Set the stroke style from a CSS color string
+  #[inline]
   pub fn set_stroke_style_string(&mut self, css_color: &str) -> &mut Self {
     self.set_stroke_style(Dye::from(css_color))
   }
   
   /// Set the stroke style from RGBA color components
+  #[inline]
   pub fn set_stroke_style_color(&mut self, r: u8, g: u8, b: u8, a: u8) -> &mut Self {
     self.set_stroke_style(Dye::Color(Color::from_argb(a, r, g, b)))
   }
   
   /// Get the current line width
+  #[inline]
   pub fn line_width(&self) -> f32 {
     self.state.stroke_width
   }
   
   /// Set the line width (returns self for chaining)
+  #[inline]
   pub fn set_line_width(&mut self, width: f32) -> &mut Self {
     // Validate: must be finite and positive (non-zero)
     if width.is_finite() && width > 0.0 {
@@ -1424,11 +1526,13 @@ impl Context2D {
   }
   
   /// Get the current global alpha
+  #[inline]
   pub fn global_alpha(&self) -> f32 {
     self.state.global_alpha
   }
   
   /// Set the global alpha (returns self for chaining)
+  #[inline]
   pub fn set_global_alpha(&mut self, alpha: f32) -> &mut Self {
     // Only set if value is in valid range [0.0, 1.0]
     if (0.0..=1.0).contains(&alpha) {
@@ -1439,22 +1543,26 @@ impl Context2D {
   }
   
   /// Get the current blend mode
+  #[inline]
   pub fn global_composite_operation(&self) -> BlendMode {
     self.state.global_composite_operation
   }
   
   /// Set the global composite operation (returns self for chaining)
+  #[inline]
   pub fn set_global_composite_operation(&mut self, mode: BlendMode) -> &mut Self {
     self.state.global_composite_operation = mode;
     self
   }
   
   /// Get the current line cap style
+  #[inline]
   pub fn line_cap(&self) -> Cap {
     self.state.line_cap
   }
   
   /// Set the line cap style (returns self for chaining)
+  #[inline]
   pub fn set_line_cap(&mut self, cap: Cap) -> &mut Self {
     self.state.line_cap = cap;
     self.state.paint.set_stroke_cap(cap);
@@ -1462,11 +1570,13 @@ impl Context2D {
   }
   
   /// Get the current line join style
+  #[inline]
   pub fn line_join(&self) -> Join {
     self.state.line_join
   }
   
   /// Set the line join style (returns self for chaining)
+  #[inline]
   pub fn set_line_join(&mut self, join: Join) -> &mut Self {
     self.state.line_join = join;
     self.state.paint.set_stroke_join(join);
@@ -1474,11 +1584,13 @@ impl Context2D {
   }
   
   /// Get the current miter limit
+  #[inline]
   pub fn miter_limit(&self) -> f32 {
     self.state.miter_limit
   }
   
   /// Set the miter limit (returns self for chaining)
+  #[inline]
   pub fn set_miter_limit(&mut self, limit: f32) -> &mut Self {
     if limit > 0.0 {
       self.state.miter_limit = limit;
@@ -1488,14 +1600,15 @@ impl Context2D {
   }
   
   /// Get the current line dash pattern
+  #[inline]
   pub fn get_line_dash(&self) -> Vec<f32> {
-    self.state.line_dash_list.clone()
+    self.state.line_dash_list.to_vec()
   }
   
   /// Set the line dash pattern (returns self for chaining)
   pub fn set_line_dash(&mut self, segments: Vec<f32>) -> &mut Self {
     // Validate the dash pattern
-    let mut valid_segments = Vec::new();
+    let mut valid_segments: SmallVec<[f32; 8]> = SmallVec::new();
     let mut has_invalid = false;
     for &segment in &segments {
       if segment.is_finite() && segment >= 0.0 {
@@ -1504,28 +1617,33 @@ impl Context2D {
         has_invalid = true;
       }
     }
-    
+
     // If all segments are invalid, don't update the dash list
     if has_invalid && valid_segments.is_empty() {
       return self;
     }
-    
+
     // If we have an odd number of segments, double the pattern
     if valid_segments.len() % 2 == 1 {
-      let copy = valid_segments.clone();
-      valid_segments.extend(copy);
+      let len = valid_segments.len();
+      valid_segments.reserve(len);
+      for i in 0..len {
+        valid_segments.push(valid_segments[i]);
+      }
     }
-    
+
     self.state.line_dash_list = valid_segments;
     self
   }
   
   /// Get the current line dash offset
+  #[inline]
   pub fn line_dash_offset(&self) -> f32 {
     self.state.line_dash_offset
   }
   
   /// Set the line dash offset (returns self for chaining)
+  #[inline]
   pub fn set_line_dash_offset(&mut self, offset: f32) -> &mut Self {
     if offset.is_finite() {
       self.state.line_dash_offset = offset;
@@ -1534,33 +1652,39 @@ impl Context2D {
   }
 
   /// Get the line dash fit style
+  #[inline]
   pub fn line_dash_fit(&self) -> path_1d_path_effect::Style {
     self.state.line_dash_fit
   }
 
   /// Set the line dash fit style (returns self for chaining)
+  #[inline]
   pub fn set_line_dash_fit(&mut self, style: path_1d_path_effect::Style) -> &mut Self {
     self.state.line_dash_fit = style;
     self
   }
 
   /// Get the line dash marker path
+  #[inline]
   pub fn line_dash_marker(&self) -> Option<&Path> {
     self.state.line_dash_marker.as_ref()
   }
 
   /// Set the line dash marker path (returns self for chaining)
+  #[inline]
   pub fn set_line_dash_marker(&mut self, path: Option<Path>) -> &mut Self {
     self.state.line_dash_marker = path;
     self
   }
   
   /// Get the current shadow blur radius
+  #[inline]
   pub fn shadow_blur(&self) -> f32 {
     self.state.shadow_blur
   }
   
   /// Set the shadow blur radius (returns self for chaining)
+  #[inline]
   pub fn set_shadow_blur(&mut self, blur: f32) -> &mut Self {
     if blur.is_finite() && blur >= 0.0 {
       self.state.shadow_blur = blur;
@@ -1569,17 +1693,20 @@ impl Context2D {
   }
   
   /// Get the current shadow color
+  #[inline]
   pub fn shadow_color(&self) -> Color {
     self.state.shadow_color
   }
   
   /// Set the shadow color (returns self for chaining)
+  #[inline]
   pub fn set_shadow_color(&mut self, color: Color) -> &mut Self {
     self.state.shadow_color = color;
     self
   }
   
   /// Set the shadow color from CSS string (returns self for chaining)
+  #[inline]
   pub fn set_shadow_color_string(&mut self, color: &str) -> &mut Self {
     if let Some(c) = crate::utils::css_to_color(color) {
       self.state.shadow_color = c;
@@ -1588,11 +1715,13 @@ impl Context2D {
   }
   
   /// Get the current shadow X offset
+  #[inline]
   pub fn shadow_offset_x(&self) -> f32 {
     self.state.shadow_offset.x
   }
   
   /// Set the shadow X offset (returns self for chaining)
+  #[inline]
   pub fn set_shadow_offset_x(&mut self, x: f32) -> &mut Self {
     if x.is_finite() {
       self.state.shadow_offset.x = x;
@@ -1601,11 +1730,13 @@ impl Context2D {
   }
   
   /// Get the current shadow Y offset
+  #[inline]
   pub fn shadow_offset_y(&self) -> f32 {
     self.state.shadow_offset.y
   }
   
   /// Set the shadow Y offset (returns self for chaining)
+  #[inline]
   pub fn set_shadow_offset_y(&mut self, y: f32) -> &mut Self {
     if y.is_finite() {
       self.state.shadow_offset.y = y;
@@ -1616,11 +1747,13 @@ impl Context2D {
   // Text alignment and direction properties
 
   /// Get the current text alignment
+  #[inline]
   pub fn text_align(&self) -> skia_safe::textlayout::TextAlign {
     self.state.text_align
   }
 
   /// Set the text alignment (returns self for chaining)
+  #[inline]
   pub fn set_text_align(&mut self, align: skia_safe::textlayout::TextAlign) -> &mut Self {
     self.state.text_align = align;
     self.state.graf_style.set_text_align(align);
@@ -1628,6 +1761,7 @@ impl Context2D {
   }
 
   /// Set text alignment from string
+  #[inline]
   pub fn set_text_align_string(&mut self, align: &str) -> &mut Self {
     if let Some(text_align) = crate::typography::to_text_align(align) {
       self.set_text_align(text_align);
@@ -1636,17 +1770,20 @@ impl Context2D {
   }
 
   /// Get the current text baseline
+  #[inline]
   pub fn text_baseline(&self) -> Baseline {
     self.state.text_baseline
   }
 
   /// Set the text baseline (returns self for chaining)
+  #[inline]
   pub fn set_text_baseline(&mut self, baseline: Baseline) -> &mut Self {
     self.state.text_baseline = baseline;
     self
   }
 
   /// Set text baseline from string
+  #[inline]
   pub fn set_text_baseline_string(&mut self, baseline: &str) -> &mut Self {
     if let Some(text_baseline) = crate::typography::to_text_baseline(baseline) {
       self.set_text_baseline(text_baseline);
@@ -1655,11 +1792,13 @@ impl Context2D {
   }
 
   /// Get the current text direction
+  #[inline]
   pub fn text_direction(&self) -> skia_safe::textlayout::TextDirection {
     self.state.text_direction
   }
 
   /// Set the text direction (returns self for chaining)
+  #[inline]
   pub fn set_text_direction(&mut self, direction: skia_safe::textlayout::TextDirection) -> &mut Self {
     self.state.text_direction = direction;
     self.state.graf_style.set_text_direction(direction);
@@ -1667,6 +1806,7 @@ impl Context2D {
   }
 
   /// Set text direction from string
+  #[inline]
   pub fn set_text_direction_string(&mut self, direction: &str) -> &mut Self {
     let text_dir = match direction {
       "ltr" => skia_safe::textlayout::TextDirection::LTR,
@@ -1677,11 +1817,13 @@ impl Context2D {
   }
 
   /// Get the current letter spacing
+  #[inline]
   pub fn letter_spacing(&self) -> f32 {
     self.state.letter_spacing.px_size
   }
 
   /// Set the letter spacing (returns self for chaining)
+  #[inline]
   pub fn set_letter_spacing(&mut self, spacing: f32) -> &mut Self {
     if spacing.is_finite() {
       self.state.letter_spacing = Spacing {
@@ -1695,11 +1837,13 @@ impl Context2D {
   }
 
   /// Get the current word spacing
+  #[inline]
   pub fn word_spacing(&self) -> f32 {
     self.state.word_spacing.px_size
   }
 
   /// Set the word spacing (returns self for chaining)
+  #[inline]
   pub fn set_word_spacing(&mut self, spacing: f32) -> &mut Self {
     if spacing.is_finite() {
       self.state.word_spacing = Spacing {
@@ -1713,17 +1857,20 @@ impl Context2D {
   }
 
   /// Get whether text wrapping is enabled
+  #[inline]
   pub fn text_wrap(&self) -> bool {
     self.state.text_wrap
   }
 
   /// Set text wrapping (returns self for chaining)
+  #[inline]
   pub fn set_text_wrap(&mut self, wrap: bool) -> &mut Self {
     self.state.text_wrap = wrap;
     self
   }
 
   /// Get the current font stretch
+  #[inline]
   pub fn font_stretch(&self) -> Width {
     self.state.font_stretch
   }
@@ -1757,44 +1904,52 @@ impl Context2D {
   }
 
   /// Get the current font variant
+  #[inline]
   pub fn font_variant(&self) -> &str {
     &self.state.font_variant
   }
 
   /// Get whether font hinting is enabled
+  #[inline]
   pub fn font_hinting(&self) -> bool {
     self.state.font_hinting
   }
 
   /// Set font hinting (returns self for chaining)
+  #[inline]
   pub fn set_font_hinting(&mut self, hinting: bool) -> &mut Self {
     self.state.font_hinting = hinting;
     self
   }
 
   /// Get the current text decoration
+  #[inline]
   pub fn text_decoration(&self) -> &DecorationStyle {
     &self.state.text_decoration
   }
 
   /// Set text decoration (returns self for chaining)
+  #[inline]
   pub fn set_text_decoration(&mut self, decoration: DecorationStyle) -> &mut Self {
     self.state.text_decoration = decoration;
     self
   }
 
   /// Get whether image smoothing is enabled
+  #[inline]
   pub fn image_smoothing_enabled(&self) -> bool {
     self.state.image_filter.smoothing
   }
 
   /// Set image smoothing enabled (returns self for chaining)
+  #[inline]
   pub fn set_image_smoothing_enabled(&mut self, enabled: bool) -> &mut Self {
     self.state.image_filter.smoothing = enabled;
     self
   }
 
   /// Get the image smoothing quality
+  #[inline]
   pub fn image_smoothing_quality(&self) -> &str {
     match self.state.image_filter.quality {
       FilterQuality::None => "low",
@@ -2006,6 +2161,7 @@ pub enum Dye {
 impl Dye {
 
     /// Check if this fill/stroke style is fully opaque
+    #[inline]
     pub fn is_opaque(&self) -> bool {
     match self {
       Dye::Color(color) => Color4f::from(*color).is_opaque(),
@@ -2016,6 +2172,7 @@ impl Dye {
   }
 
     /// Apply this fill/stroke style to a paint object
+    #[inline]
     pub fn mix_into(&self, paint: &mut Paint, alpha: f32, image_filter: ImageFilter) {
     match self {
       Dye::Color(color) => {

@@ -40,6 +40,7 @@ pub struct CanvasPattern {
 
 impl CanvasPattern {
     /// Create a pattern from an image
+    #[inline]
     pub fn from_image(image: &Image, canvas_width: f32, canvas_height: f32, repeat: (TileMode, TileMode)) -> Self {
         let content = image.content.clone();
         let dims = image.content.size();
@@ -58,6 +59,7 @@ impl CanvasPattern {
     }
 
     /// Create a pattern from image data
+    #[inline]
     pub fn from_image_data(image_data: &ImageData, repeat: (TileMode, TileMode)) -> Self {
         let content = Content::from_image_data(image_data);
         let dims = content.size();
@@ -68,6 +70,7 @@ impl CanvasPattern {
     }
 
     /// Create a pattern from a canvas context
+    #[inline]
     pub fn from_canvas(context: &mut Context2D, repeat: (TileMode, TileMode)) -> Self {
         let dims = context.bounds.size();
         let content = context.get_picture()
@@ -80,6 +83,7 @@ impl CanvasPattern {
     }
 
     /// Get the Skia shader for this pattern
+    #[inline]
     pub fn shader(&self, image_filter: ImageFilter) -> Option<Shader> {
         match &self.stamp.content {
             Content::Bitmap(image) => {
@@ -102,8 +106,9 @@ impl CanvasPattern {
     }
 
     /// Check if the pattern is fully opaque
-    /// 
+    ///
     /// Returns true if the pattern content has no transparency.
+    #[inline]
     pub fn is_opaque(&self) -> bool {
         match &self.stamp.content {
             Content::Bitmap(image) => image.is_opaque(),
@@ -112,11 +117,13 @@ impl CanvasPattern {
     }
 
     /// Set the transformation matrix for the pattern
+    #[inline]
     pub fn set_transform(&mut self, matrix: Matrix) {
         self.stamp.matrix = matrix;
     }
     
     /// Set the transformation matrix for the pattern from a DOMMatrix
+    #[inline]
     pub fn set_transform_from_dom_matrix(&mut self, dom_matrix: &crate::dom_matrix::DOMMatrix) {
         self.stamp.matrix = dom_matrix.to_skia_matrix();
     }
@@ -139,11 +146,13 @@ impl CanvasPattern {
     /// ```
     ///
     /// Skia from_affine expects: [scaleX, skewX, transX, skewY, scaleY, transY]
+    #[inline]
     pub fn set_transform_affine(&mut self, a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) {
         self.stamp.matrix = Matrix::from_affine(&[a, c, e, b, d, f]);
     }
 
     /// Get the pattern type and dimensions as a string
+    #[inline]
     pub fn description(&self) -> String {
         let style = match &self.stamp.content {
             Content::Bitmap(..) => "Bitmap",
@@ -153,11 +162,13 @@ impl CanvasPattern {
     }
 
     /// Get the pattern dimensions
+    #[inline]
     pub fn dimensions(&self) -> Size {
         self.stamp.dims
     }
 
     /// Get the repeat mode
+    #[inline]
     pub fn repeat_mode(&self) -> (TileMode, TileMode) {
         self.stamp.repeat
     }

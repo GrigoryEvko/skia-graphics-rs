@@ -1,5 +1,7 @@
+#![feature(portable_simd)]
+
 //! # Skia Graphics RS
-//! 
+//!
 //! A high-performance 2D graphics library built on Google's Skia graphics engine.
 //! 
 //! This library provides a complete HTML5 Canvas-compatible API with advanced features including:
@@ -21,6 +23,10 @@ pub mod canvas;
 pub mod context;
 pub mod path;
 pub mod image;
+/// Thread-local buffer pool for reusing pixel buffer allocations
+pub mod buffer_pool;
+/// SIMD-accelerated utility functions for performance-critical operations
+pub mod simd_utils;
 /// Async image loading support
 pub mod image_loader;
 /// CSS3 filter effects and image filtering
@@ -54,7 +60,7 @@ pub use skia_safe::{
 
 // Re-export main types
 pub use canvas::{Canvas, CanvasOptions};
-pub use context::{Context2D, ContextAttributes, Dye, PatternSource};
+pub use context::{Context2D, ContextAttributes, Dye, PatternSource, State};
 pub use path::Path2D;
 pub use image::{Image, ImageData, Content};
 pub use image_loader::ImageLoader;
@@ -64,7 +70,12 @@ pub use pattern::CanvasPattern;
 pub use texture::CanvasTexture;
 pub use filter::{Filter, FilterQuality, ImageFilter};
 pub use font_library::{FontLibrary, FontInfo, FamilyDetails};
-pub use typography::{Typesetter, FontSpec, Baseline, DecorationStyle, Spacing};
+pub use typography::{
+    Typesetter, FontSpec, Baseline, DecorationStyle, Spacing,
+    clear_metrics_cache, metrics_cache_len, utf16_range,
+    to_slant, from_slant, to_width, from_width,
+    to_text_align, from_text_align, to_text_baseline, from_text_baseline,
+};
 pub use dom_matrix::{DOMMatrix, DOMPoint, DOMRect};
 
 // Export context page for export options

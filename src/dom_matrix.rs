@@ -18,6 +18,7 @@ pub struct DOMMatrix {
 }
 
 impl Default for DOMMatrix {
+    #[inline]
     fn default() -> Self {
         Self::new()
     }
@@ -25,6 +26,7 @@ impl Default for DOMMatrix {
 
 impl DOMMatrix {
     /// Create a new identity matrix
+    #[inline]
     pub fn new() -> Self {
         let mut values = [0.0; 16];
         // Set identity matrix
@@ -51,6 +53,7 @@ impl DOMMatrix {
     ///
     /// Skia from_affine expects: [scaleX, skewY, skewX, scaleY, transX, transY]
     /// which maps to Canvas API as: [a, b, c, d, e, f]
+    #[inline]
     pub fn from_2d(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32) -> Self {
         let matrix = Matrix::from_affine(&[a, b, c, d, e, f]);
         let mut values = [0.0; 16];
@@ -75,6 +78,7 @@ impl DOMMatrix {
     }
     
     /// Create from array of values
+    #[inline]
     pub fn from_float32_array(values: &[f32]) -> Result<Self, String> {
         if values.len() == 6 {
             // 2D matrix [a, b, c, d, e, f]
@@ -117,75 +121,101 @@ impl DOMMatrix {
     }
     
     /// Get the internal Skia matrix (for 2D operations)
+    #[inline]
     pub fn to_skia_matrix(&self) -> Matrix {
         self.matrix
     }
-    
+
     /// Check if this is a 2D transform
+    #[inline]
     pub fn is_2d(&self) -> bool {
         self.is_2d
     }
-    
+
     /// Check if this is an identity matrix
+    #[inline]
     pub fn is_identity(&self) -> bool {
         self.is_2d && self.matrix.is_identity()
     }
     
     // 2D matrix components (aliases)
     /// Get the a component (m11) of the 2D transformation matrix
+    #[inline]
     pub fn a(&self) -> f64 { self.values[0] }
     /// Get the b component (m12) of the 2D transformation matrix
+    #[inline]
     pub fn b(&self) -> f64 { self.values[1] }
     /// Get the c component (m21) of the 2D transformation matrix
+    #[inline]
     pub fn c(&self) -> f64 { self.values[4] }
     /// Get the d component (m22) of the 2D transformation matrix
+    #[inline]
     pub fn d(&self) -> f64 { self.values[5] }
     /// Get the e component (m41) of the 2D transformation matrix
+    #[inline]
     pub fn e(&self) -> f64 { self.values[12] }
     /// Get the f component (m42) of the 2D transformation matrix
+    #[inline]
     pub fn f(&self) -> f64 { self.values[13] }
     
     // 4x4 matrix components
     /// Get the m11 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m11(&self) -> f64 { self.values[0] }
     /// Get the m12 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m12(&self) -> f64 { self.values[1] }
     /// Get the m13 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m13(&self) -> f64 { self.values[2] }
     /// Get the m14 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m14(&self) -> f64 { self.values[3] }
-    
+
     /// Get the m21 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m21(&self) -> f64 { self.values[4] }
     /// Get the m22 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m22(&self) -> f64 { self.values[5] }
     /// Get the m23 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m23(&self) -> f64 { self.values[6] }
     /// Get the m24 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m24(&self) -> f64 { self.values[7] }
-    
+
     /// Get the m31 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m31(&self) -> f64 { self.values[8] }
     /// Get the m32 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m32(&self) -> f64 { self.values[9] }
     /// Get the m33 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m33(&self) -> f64 { self.values[10] }
     /// Get the m34 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m34(&self) -> f64 { self.values[11] }
-    
+
     /// Get the m41 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m41(&self) -> f64 { self.values[12] }
     /// Get the m42 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m42(&self) -> f64 { self.values[13] }
     /// Get the m43 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m43(&self) -> f64 { self.values[14] }
     /// Get the m44 component of the 4x4 transformation matrix
+    #[inline]
     pub fn m44(&self) -> f64 { self.values[15] }
     
     /// Synchronize the values array from the internal Skia matrix.
     /// This must be called after any 2D transformation operation to ensure
     /// the public getters (a, b, c, d, e, f) return correct values that
     /// account for all cumulative transformations.
+    #[inline]
     fn sync_values_from_matrix(&mut self) {
         self.values[0] = self.matrix.scale_x() as f64;   // a / m11
         self.values[1] = self.matrix.skew_y() as f64;    // b / m12
@@ -225,6 +255,7 @@ impl DOMMatrix {
     /// let transformed2 = point.matrix_transform(&result2);
     /// assert!((transformed2.x - 20.0).abs() < 0.0001);
     /// ```
+    #[inline]
     pub fn multiply(&self, other: &DOMMatrix) -> DOMMatrix {
         if self.is_2d && other.is_2d {
             let result = Matrix::concat(&self.matrix, &other.matrix);
@@ -262,6 +293,7 @@ impl DOMMatrix {
     }
     
     /// Translate the matrix
+    #[inline]
     pub fn translate(&mut self, tx: f64, ty: f64, tz: f64) -> &mut Self {
         if tz == 0.0 && self.is_2d {
             let translation = Matrix::translate((tx as f32, ty as f32));
@@ -280,6 +312,7 @@ impl DOMMatrix {
     }
     
     /// Scale the matrix
+    #[inline]
     pub fn scale(&mut self, sx: f64, sy: f64, sz: f64) -> &mut Self {
         if sz == 1.0 && self.is_2d {
             let scale_matrix = Matrix::scale((sx as f32, sy as f32));
@@ -298,6 +331,7 @@ impl DOMMatrix {
     }
     
     /// Rotate the matrix (angle in degrees)
+    #[inline]
     pub fn rotate(&mut self, angle: f64) -> &mut Self {
         if self.is_2d {
             let rotation = Matrix::rotate_deg(angle as f32);
@@ -308,6 +342,7 @@ impl DOMMatrix {
     }
     
     /// Get the inverse of this matrix
+    #[inline]
     pub fn inverse(&self) -> Option<DOMMatrix> {
         if self.is_2d {
             self.matrix.invert().map(|inv| {
@@ -351,6 +386,7 @@ impl DOMMatrix {
     }
     
     /// Convert to Float32Array format
+    #[inline]
     pub fn to_float32_array(&self) -> Vec<f32> {
         if self.is_2d {
             vec![
@@ -364,11 +400,13 @@ impl DOMMatrix {
     }
     
     /// Convert to Float64Array format
+    #[inline]
     pub fn to_float64_array(&self) -> Vec<f64> {
         self.values.to_vec()
     }
-    
+
     /// Convert to JSON representation (W3C spec compatible)
+    #[inline]
     pub fn to_json(&self) -> Value {
         json!({
             "a": self.a(),
@@ -414,16 +452,19 @@ pub struct DOMPoint {
 
 impl DOMPoint {
     /// Create a new 2D point
+    #[inline]
     pub fn new(x: f64, y: f64) -> Self {
         Self { x, y, z: 0.0, w: 1.0 }
     }
-    
+
     /// Create a new 3D point
+    #[inline]
     pub fn new_3d(x: f64, y: f64, z: f64, w: f64) -> Self {
         Self { x, y, z, w }
     }
-    
+
     /// Transform this point by a matrix
+    #[inline]
     pub fn matrix_transform(&self, matrix: &DOMMatrix) -> DOMPoint {
         if matrix.is_2d && self.z == 0.0 && self.w == 1.0 {
             // 2D transformation
@@ -439,8 +480,9 @@ impl DOMPoint {
             DOMPoint::new_3d(x, y, z, w)
         }
     }
-    
+
     /// Convert to JSON representation (W3C spec compatible)
+    #[inline]
     pub fn to_json(&self) -> Value {
         json!({
             "x": self.x,
@@ -466,31 +508,37 @@ pub struct DOMRect {
 
 impl DOMRect {
     /// Create a new rectangle
+    #[inline]
     pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self { x, y, width, height }
     }
-    
+
     /// Get the top edge
+    #[inline]
     pub fn top(&self) -> f64 {
         self.y.min(self.y + self.height)
     }
-    
+
     /// Get the right edge
+    #[inline]
     pub fn right(&self) -> f64 {
         self.x.max(self.x + self.width)
     }
-    
+
     /// Get the bottom edge
+    #[inline]
     pub fn bottom(&self) -> f64 {
         self.y.max(self.y + self.height)
     }
-    
+
     /// Get the left edge
+    #[inline]
     pub fn left(&self) -> f64 {
         self.x.min(self.x + self.width)
     }
-    
+
     /// Convert to JSON representation (W3C spec compatible)
+    #[inline]
     pub fn to_json(&self) -> Value {
         json!({
             "x": self.x,
